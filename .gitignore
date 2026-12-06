@@ -16,3 +16,9 @@ output/*
 !output/prototype_crops_900_1050.mp4
 !output/samples_crops/
 !output/samples_crops/*.png
+!output/prototype_ivf_900_1050.mp4
+!output/samples_ivf/
+!output/samples_ivf/*.png
+!output/prototype_scurve_900_1050.mp4
+!output/samples_scurve/
+!output/samples_scurve/*.png

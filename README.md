@@ -9,11 +9,13 @@ An end-to-end Python pipeline that recreates **Bad Apple!!** at 30 fps with a 4�
 | Baseline | 3,000 tiles | — | [video](output/prototype_900_1050.mp4) |
 | Sharp matcher | 3,000 tiles, D4 | — | [video](output/prototype_sharp_900_1050.mp4) |
 | Strict 60k | 60,000 tiles, 65k descriptors | 92.1% | [video](output/prototype_60k_900_1050.mp4) |
-| Shifted crops (current) | 60,000 tiles, 500k descriptors | **95.2%** | [video](output/prototype_crops_900_1050.mp4) |
+| Shifted crops | 60,000 tiles, 500k descriptors | **95.2%** | [video](output/prototype_crops_900_1050.mp4) |
+| IVF-SQ + re-rank | 60,000 tiles, 1.19M descriptors | 94.5% | [video](output/prototype_ivf_900_1050.mp4) |
+| S-curve + texture filter (current) | same index, textureless solids removed | 94.5% | [video](output/prototype_scurve_900_1050.mp4) |
 
-| Baseline | Sharp matcher | Strict 60k | Shifted crops |
-| --- | --- | --- | --- |
-| ![Baseline frame 974](output/samples/frame_00974.png) | ![Sharp frame 974](output/samples_sharp/frame_00974.png) | ![60k frame 974](output/samples_60k/frame_00974.png) | ![Crops frame 974](output/samples_crops/frame_00974.png) |
+| Shifted crops | IVF-SQ + re-rank | S-curve (current) |
+| --- | --- | --- |
+| ![Crops frame 974](output/samples_crops/frame_00974.png) | ![IVF frame 974](output/samples_ivf/frame_00974.png) | ![S-curve frame 974](output/samples_scurve/frame_00974.png) |
 
 ## Phase 1 (the current stopping point)
 

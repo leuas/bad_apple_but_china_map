@@ -17,12 +17,27 @@ from .geo import haversine_km
 from .matcher import FeatureIndex, TemporalMatcher
 
 WIDTH, HEIGHT, FPS = 1920, 1080, 30
-DISPLAY_LEVEL_LOW, DISPLAY_LEVEL_HIGH = 20.0, 205.0
-# One subtle global levels curve for every displayed satellite tile.
-LEVELS_LUT = [
-    int(round(min(255.0, max(0.0, (value - DISPLAY_LEVEL_LOW) / (DISPLAY_LEVEL_HIGH - DISPLAY_LEVEL_LOW) * 255.0))))
-    for value in range(256)
-] * 3
+DISPLAY_LEVEL_LOW, DISPLAY_LEVEL_HIGH = 10.0, 235.0
+DISPLAY_CURVE_STRENGTH = 0.6
+
+
+def _build_display_lut() -> list[int]:
+    """Wide [10, 235] stretch blended with a smoothstep S-curve.
+
+    The blend keeps mid-tone slope above 1 for contrast while giving shadows and
+    highlights a gentle shoulder (end slope 1 - strength), so terrain texture in
+    snow and dark water is compressed rather than clipped to flat 0/255.
+    """
+    lut = []
+    for value in range(256):
+        t = min(1.0, max(0.0, (value - DISPLAY_LEVEL_LOW) / (DISPLAY_LEVEL_HIGH - DISPLAY_LEVEL_LOW)))
+        smooth = t * t * (3.0 - 2.0 * t)
+        lut.append(int(round(255.0 * ((1.0 - DISPLAY_CURVE_STRENGTH) * t + DISPLAY_CURVE_STRENGTH * smooth))))
+    return lut * 3
+
+
+LEVELS_LUT = _build_display_lut()
+
 ORANGE = (255, 126, 28)
 DARK = (11, 14, 18)
 PANEL = (20, 25, 31)
@@ -196,6 +211,7 @@ def render_clip(
     end_frame: int = 1050,
     solid_top_k: int = 40,
     edge_top_k: int = 1,
+    edge_candidates: int = 32,
     edge_std_threshold: float = 0.1,
     edge_cooldown_scale: float = 0.0,
     cooldown_frames: float = 45.0,
@@ -213,6 +229,7 @@ def render_clip(
         index,
         solid_top_k=solid_top_k,
         edge_top_k=edge_top_k,
+        edge_candidates=edge_candidates,
         edge_std_threshold=edge_std_threshold,
         edge_cooldown_scale=edge_cooldown_scale,
         cooldown_frames=cooldown_frames,
@@ -320,10 +337,10 @@ def render_clip(
                 draw.text((stat_x, y + 23), value, font=value_font, fill=WHITE if stat_number else ORANGE)
             draw.text((1100, 731), "LIVE MATCH PARAMETERS", font=label_font, fill=MUTED)
             parameter_lines = (
-                f"TOP-K SOLID {solid_top_k} / EDGE {edge_top_k}    COOLDOWN {cooldown_frames:.0f}f",
-                f"FIXED LUMINANCE {index.contrast[0]:.0f} — {index.contrast[1]:.0f}    DISPLAY LEVELS {DISPLAY_LEVEL_LOW:.0f} — {DISPLAY_LEVEL_HIGH:.0f}",
-                "ESRI WORLD IMAGERY + AWS TERRARIUM ELEVATION",
-                f"MAX HOLD {max_hold}f    10 VIEWS/TILE × D4 8×    4 × 4 TILES    WGS-84",
+                f"SOLID TOP-{solid_top_k} • EDGE TOP-{edge_candidates} + RE-RANK",
+                f"LUMA {index.contrast[0]:.0f}–{index.contrast[1]:.0f} • S-CURVE {DISPLAY_LEVEL_LOW:.0f}–{DISPLAY_LEVEL_HIGH:.0f}",
+                "ESRI IMAGERY • AWS TERRARIUM",
+                f"COOLDOWN {cooldown_frames:.0f}f • HOLD {max_hold}f • IVF-SQ8 • D4",
             )
             for line_number, line in enumerate(parameter_lines):
                 draw.text((1100, 767 + line_number * 29), line, font=small_font, fill=WHITE if line_number < 2 else MUTED)
@@ -331,7 +348,7 @@ def render_clip(
             draw.text((1100, 944), "REAL SATELLITE LOCATIONS • 30 FPS • FRAME-SYNCHRONIZED AUDIO", font=small_font, fill=WHITE)
             draw.text(
                 (1100, 980),
-                "Index library: {:,} tiles / {:,} descriptors".format(index.base_tile_count, len(index.features)),
+                "Index library: {:,} tiles / {:,} descriptors".format(index.base_tile_count, index.descriptor_count),
                 font=small_font,
                 fill=MUTED,
             )

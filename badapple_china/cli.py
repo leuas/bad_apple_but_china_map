@@ -72,12 +72,8 @@ def make_parser() -> argparse.ArgumentParser:
         default=True,
         help="index all eight rotations/reflections (default: enabled)",
     )
-    index.add_argument(
-        "--max-descriptors",
-        type=int,
-        default=500_000,
-        help="cap final D4-expanded descriptor count (default: 500000)",
-    )
+    index.add_argument("--dark-views", type=int, default=1500, help="darkest solid views to keep")
+    index.add_argument("--bright-views", type=int, default=800, help="maximum neutral-white solid views")
 
     diagnostics = sub.add_parser("diagnose-index", help="count the candidate view pool by class")
     diagnostics.add_argument("--data-dir", type=Path, default=Path("data"))
@@ -96,6 +92,7 @@ def make_parser() -> argparse.ArgumentParser:
     render.add_argument("--end-frame", type=int, default=1050, help="exclusive end frame")
     render.add_argument("--solid-top-k", type=int, default=40)
     render.add_argument("--edge-top-k", type=int, default=1)
+    render.add_argument("--edge-candidates", type=int, default=32, help="FAISS Top-N before binary re-rank")
     render.add_argument("--edge-std-threshold", type=float, default=0.1)
     render.add_argument("--edge-cooldown-scale", type=float, default=0.0)
     render.add_argument("--cooldown-frames", type=float, default=45.0)
@@ -119,9 +116,11 @@ def make_parser() -> argparse.ArgumentParser:
         default=True,
         help="index all eight rotations/reflections (default: enabled)",
     )
-    prototype.add_argument("--max-descriptors", type=int, default=500_000)
+    prototype.add_argument("--dark-views", type=int, default=1500)
+    prototype.add_argument("--bright-views", type=int, default=800)
     prototype.add_argument("--solid-top-k", type=int, default=40)
     prototype.add_argument("--edge-top-k", type=int, default=1)
+    prototype.add_argument("--edge-candidates", type=int, default=32)
     prototype.add_argument("--edge-std-threshold", type=float, default=0.1)
     prototype.add_argument("--edge-cooldown-scale", type=float, default=0.0)
     prototype.add_argument("--cooldown-frames", type=float, default=45.0)
@@ -139,7 +138,7 @@ def main() -> None:
         download_geojson(args.geojson)
         asyncio.run(build_catalog(args.data_dir, args.geojson, args.limit, args.seed, args.concurrency, args.rate))
     elif args.command == "index":
-        build_features(args.data_dir, args.output, args.augment_d4, args.max_descriptors)
+        build_features(args.data_dir, args.output, args.augment_d4, args.dark_views, args.bright_views)
     elif args.command == "diagnose-index":
         diagnose_catalog(args.data_dir)
     elif args.command == "download-video":
@@ -147,18 +146,18 @@ def main() -> None:
     elif args.command == "render":
         render_clip(
             args.data_dir, args.features, args.geojson, args.source_video, args.output, args.samples_dir,
-            args.start_frame, args.end_frame, args.solid_top_k, args.edge_top_k,
+            args.start_frame, args.end_frame, args.solid_top_k, args.edge_top_k, args.edge_candidates,
             args.edge_std_threshold, args.edge_cooldown_scale, args.cooldown_frames,
             args.cooldown_penalty, args.hysteresis_penalty, args.max_hold,
         )
     elif args.command == "prototype":
         download_geojson(args.geojson)
         asyncio.run(build_catalog(args.data_dir, args.geojson, 3000, args.seed, args.concurrency, args.rate))
-        build_features(args.data_dir, args.features, args.augment_d4, args.max_descriptors)
+        build_features(args.data_dir, args.features, args.augment_d4, args.dark_views, args.bright_views)
         source = args.source_video or download_video(args.data_dir, args.video_url)
         render_clip(
             args.data_dir, args.features, args.geojson, source, args.output, args.samples_dir,
-            900, 1050, args.solid_top_k, args.edge_top_k, args.edge_std_threshold,
+            900, 1050, args.solid_top_k, args.edge_top_k, args.edge_candidates, args.edge_std_threshold,
             args.edge_cooldown_scale, args.cooldown_frames, args.cooldown_penalty,
             args.hysteresis_penalty, args.max_hold,
         )
