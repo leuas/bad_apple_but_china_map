@@ -1,0 +1,136 @@
+from __future__ import annotations
+
+import argparse
+import asyncio
+import subprocess
+import sys
+from pathlib import Path
+
+from .catalog import build_catalog
+from .features import build_features
+from .geo import CHINA_GEOJSON_URL, download_geojson
+from .render import render_clip
+
+DEFAULT_VIDEO_URL = "https://www.youtube.com/watch?v=FtutLA63Cp8"
+
+
+def download_video(data_dir: Path, url: str = DEFAULT_VIDEO_URL) -> Path:
+    data_dir.mkdir(parents=True, exist_ok=True)
+    merged = data_dir / "bad_apple_source.mp4"
+    if merged.exists():
+        print(f"source video cached: {merged}")
+        return merged
+    template = str(data_dir / "bad_apple_source.%(ext)s")
+    command = [
+        sys.executable,
+        "-m",
+        "yt_dlp",
+        "--no-playlist",
+        "--format",
+        "bv*[height<=1080]+ba/b[height<=1080]",
+        "--merge-output-format",
+        "mp4",
+        "--output",
+        template,
+        url,
+    ]
+    subprocess.run(command, check=True)
+    if not merged.exists():
+        raise RuntimeError("yt-dlp exited successfully but the merged MP4 was not created")
+    return merged
+
+
+def add_common_paths(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument("--data-dir", type=Path, default=Path("data"))
+    parser.add_argument("--geojson", type=Path, default=Path("data/china_provinces.geojson"))
+
+
+def make_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="badapple-china",
+        description="Render Bad Apple!! with a 4x4 grid of real satellite tiles from China.",
+    )
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    geo = sub.add_parser("download-geo", help="download China province boundaries")
+    geo.add_argument("--geojson", type=Path, default=Path("data/china_provinces.geojson"))
+    geo.add_argument("--url", default=CHINA_GEOJSON_URL)
+
+    scrape = sub.add_parser("scrape", help="build/resume the satellite and elevation catalog")
+    add_common_paths(scrape)
+    scrape.add_argument("--limit", type=int, default=3000)
+    scrape.add_argument("--seed", type=int, default=2025)
+    scrape.add_argument("--concurrency", type=int, default=16)
+    scrape.add_argument("--rate", type=float, default=8.0, help="maximum requests per second per source")
+
+    index = sub.add_parser("index", help="build global-stretch 16x16 descriptors")
+    index.add_argument("--data-dir", type=Path, default=Path("data"))
+    index.add_argument("--output", type=Path, default=Path("data/features.npz"))
+
+    video = sub.add_parser("download-video", help="download the source with yt-dlp")
+    video.add_argument("--data-dir", type=Path, default=Path("data"))
+    video.add_argument("--video-url", default=DEFAULT_VIDEO_URL)
+
+    render = sub.add_parser("render", help="render a frame interval and pipe RGB into FFmpeg")
+    add_common_paths(render)
+    render.add_argument("--features", type=Path, default=Path("data/features.npz"))
+    render.add_argument("--source-video", type=Path, required=True)
+    render.add_argument("--output", type=Path, default=Path("output/prototype_900_1050.mp4"))
+    render.add_argument("--samples-dir", type=Path, default=Path("output/samples"))
+    render.add_argument("--start-frame", type=int, default=900)
+    render.add_argument("--end-frame", type=int, default=1050, help="exclusive end frame")
+    render.add_argument("--top-k", type=int, default=24)
+    render.add_argument("--cooldown-frames", type=float, default=45.0)
+    render.add_argument("--cooldown-penalty", type=float, default=0.045)
+    render.add_argument("--hysteresis-penalty", type=float, default=0.012)
+    render.add_argument("--max-hold", type=int, default=18)
+
+    prototype = sub.add_parser("prototype", help="run the complete 3,000-tile, five-second Phase 1")
+    add_common_paths(prototype)
+    prototype.add_argument("--features", type=Path, default=Path("data/features.npz"))
+    prototype.add_argument("--video-url", default=DEFAULT_VIDEO_URL)
+    prototype.add_argument("--source-video", type=Path)
+    prototype.add_argument("--output", type=Path, default=Path("output/prototype_900_1050.mp4"))
+    prototype.add_argument("--samples-dir", type=Path, default=Path("output/samples"))
+    prototype.add_argument("--seed", type=int, default=2025)
+    prototype.add_argument("--concurrency", type=int, default=16)
+    prototype.add_argument("--rate", type=float, default=8.0)
+    prototype.add_argument("--top-k", type=int, default=24)
+    prototype.add_argument("--cooldown-frames", type=float, default=45.0)
+    prototype.add_argument("--cooldown-penalty", type=float, default=0.045)
+    prototype.add_argument("--hysteresis-penalty", type=float, default=0.012)
+    prototype.add_argument("--max-hold", type=int, default=18)
+    return parser
+
+
+def main() -> None:
+    args = make_parser().parse_args()
+    if args.command == "download-geo":
+        print(download_geojson(args.geojson, args.url))
+    elif args.command == "scrape":
+        download_geojson(args.geojson)
+        asyncio.run(build_catalog(args.data_dir, args.geojson, args.limit, args.seed, args.concurrency, args.rate))
+    elif args.command == "index":
+        build_features(args.data_dir, args.output)
+    elif args.command == "download-video":
+        print(download_video(args.data_dir, args.video_url))
+    elif args.command == "render":
+        render_clip(
+            args.data_dir, args.features, args.geojson, args.source_video, args.output, args.samples_dir,
+            args.start_frame, args.end_frame, args.top_k, args.cooldown_frames,
+            args.cooldown_penalty, args.hysteresis_penalty, args.max_hold,
+        )
+    elif args.command == "prototype":
+        download_geojson(args.geojson)
+        asyncio.run(build_catalog(args.data_dir, args.geojson, 3000, args.seed, args.concurrency, args.rate))
+        build_features(args.data_dir, args.features)
+        source = args.source_video or download_video(args.data_dir, args.video_url)
+        render_clip(
+            args.data_dir, args.features, args.geojson, source, args.output, args.samples_dir,
+            900, 1050, args.top_k, args.cooldown_frames, args.cooldown_penalty,
+            args.hysteresis_penalty, args.max_hold,
+        )
+
+
+if __name__ == "__main__":
+    main()

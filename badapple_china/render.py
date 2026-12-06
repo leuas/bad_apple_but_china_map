@@ -1,0 +1,314 @@
+from __future__ import annotations
+
+import json
+import math
+import subprocess
+from collections import OrderedDict
+from pathlib import Path
+
+import numpy as np
+from PIL import Image, ImageDraw, ImageFont, ImageOps
+from pyproj import Transformer
+
+from .geo import haversine_km
+from .matcher import FeatureIndex, TemporalMatcher
+
+WIDTH, HEIGHT, FPS = 1920, 1080, 30
+ORANGE = (255, 126, 28)
+DARK = (11, 14, 18)
+PANEL = (20, 25, 31)
+MUTED = (137, 148, 157)
+WHITE = (237, 241, 243)
+
+
+def _font(size: int, bold: bool = False) -> ImageFont.FreeTypeFont | ImageFont.ImageFont:
+    names = [
+        "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf" if bold else "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+        "/System/Library/Fonts/Supplemental/Arial Bold.ttf" if bold else "/System/Library/Fonts/Supplemental/Arial.ttf",
+    ]
+    for name in names:
+        try:
+            return ImageFont.truetype(name, size)
+        except OSError:
+            pass
+    return ImageFont.load_default()
+
+
+class TileCache:
+    def __init__(self, data_dir: Path, size: int = 384):
+        self.data_dir = data_dir
+        self.size = size
+        self.cache: OrderedDict[str, Image.Image] = OrderedDict()
+
+    def get(self, relative: str) -> Image.Image:
+        if relative in self.cache:
+            image = self.cache.pop(relative)
+            self.cache[relative] = image
+            return image
+        with Image.open(self.data_dir / relative) as source:
+            image = source.convert("RGB").resize((256, 256), Image.Resampling.LANCZOS)
+        self.cache[relative] = image
+        if len(self.cache) > self.size:
+            self.cache.popitem(last=False)
+        return image
+
+
+class RadarMap:
+    def __init__(self, geojson_path: Path, size: tuple[int, int] = (390, 285)):
+        self.width, self.height = size
+        data = json.loads(geojson_path.read_text("utf-8"))
+        transformer = Transformer.from_crs(
+            "EPSG:4326",
+            "+proj=aea +lat_1=25 +lat_2=47 +lat_0=0 +lon_0=105 +datum=WGS84 +units=m +no_defs",
+            always_xy=True,
+        )
+        self.transformer = transformer
+        projected: list[list[tuple[float, float]]] = []
+        all_x: list[float] = []
+        all_y: list[float] = []
+        for feature in data["features"]:
+            geometry = feature["geometry"]
+            polygons = geometry["coordinates"] if geometry["type"] == "MultiPolygon" else [geometry["coordinates"]]
+            for polygon in polygons:
+                for ring in polygon:
+                    if len(ring) < 2:
+                        continue
+                    xs, ys = transformer.transform([p[0] for p in ring], [p[1] for p in ring])
+                    line = list(zip(xs, ys))
+                    projected.append(line)
+                    all_x.extend(xs)
+                    all_y.extend(ys)
+        self.min_x, self.max_x = min(all_x), max(all_x)
+        self.min_y, self.max_y = min(all_y), max(all_y)
+        self.pad = 12
+        self.lines = [[self._screen(x, y) for x, y in line] for line in projected]
+        self.base = Image.new("RGB", size, PANEL)
+        draw = ImageDraw.Draw(self.base)
+        # Radar rings sit behind the projected province boundaries.
+        center = (self.width // 2, self.height // 2)
+        for radius in (45, 90, 135, 180):
+            draw.ellipse((center[0] - radius, center[1] - radius, center[0] + radius, center[1] + radius), outline=(38, 48, 54), width=1)
+        draw.line((center[0], 5, center[0], self.height - 5), fill=(38, 48, 54))
+        draw.line((5, center[1], self.width - 5, center[1]), fill=(38, 48, 54))
+        for line in self.lines:
+            draw.line(line, fill=(96, 105, 110), width=1, joint="curve")
+
+    def _screen(self, x: float, y: float) -> tuple[int, int]:
+        available_w = self.width - 2 * self.pad
+        available_h = self.height - 2 * self.pad
+        scale = min(available_w / (self.max_x - self.min_x), available_h / (self.max_y - self.min_y))
+        used_w = (self.max_x - self.min_x) * scale
+        used_h = (self.max_y - self.min_y) * scale
+        sx = (self.width - used_w) / 2 + (x - self.min_x) * scale
+        sy = (self.height - used_h) / 2 + (self.max_y - y) * scale
+        return int(sx), int(sy)
+
+    def render(self, lons: np.ndarray, lats: np.ndarray, frame_number: int) -> Image.Image:
+        image = self.base.copy()
+        draw = ImageDraw.Draw(image)
+        center = (self.width // 2, self.height // 2)
+        angle = frame_number / FPS * 1.7
+        length = max(self.width, self.height)
+        draw.line(
+            (center[0], center[1], center[0] + math.cos(angle) * length, center[1] + math.sin(angle) * length),
+            fill=(113, 62, 24),
+            width=2,
+        )
+        xs, ys = self.transformer.transform(lons.tolist(), lats.tolist())
+        for x, y in zip(xs, ys):
+            sx, sy = self._screen(x, y)
+            draw.ellipse((sx - 5, sy - 5, sx + 5, sy + 5), fill=ORANGE, outline=(255, 205, 132), width=1)
+        return image
+
+
+def _fit(image: Image.Image, size: tuple[int, int], fill: tuple[int, int, int] = (0, 0, 0)) -> Image.Image:
+    result = Image.new("RGB", size, fill)
+    copy = ImageOps.contain(image.convert("RGB"), size, Image.Resampling.LANCZOS)
+    result.paste(copy, ((size[0] - copy.width) // 2, (size[1] - copy.height) // 2))
+    return result
+
+
+def _queries(frame: Image.Image, contrast: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    gray = ImageOps.grayscale(frame).resize((64, 64), Image.Resampling.LANCZOS)
+    pixels = np.asarray(gray, dtype=np.float32)
+    low, high = map(float, contrast)
+    normalized = np.clip((pixels - low) / (high - low), 0.0, 1.0)
+    blocks = normalized.reshape(4, 16, 4, 16).transpose(0, 2, 1, 3)
+    return blocks.reshape(16, 256).astype(np.float32), normalized
+
+
+def _blocks_to_image(blocks: np.ndarray) -> np.ndarray:
+    return blocks.transpose(0, 2, 1, 3).reshape(64, 64)
+
+
+def _read_exact(stream, size: int) -> bytes:
+    chunks: list[bytes] = []
+    remaining = size
+    while remaining:
+        chunk = stream.read(remaining)
+        if not chunk:
+            break
+        chunks.append(chunk)
+        remaining -= len(chunk)
+    return b"".join(chunks)
+
+
+def render_clip(
+    data_dir: Path,
+    feature_path: Path,
+    geojson_path: Path,
+    source_video: Path,
+    output_video: Path,
+    samples_dir: Path,
+    start_frame: int = 900,
+    end_frame: int = 1050,
+    top_k: int = 24,
+    cooldown_frames: float = 45.0,
+    cooldown_penalty: float = 0.045,
+    hysteresis_penalty: float = 0.012,
+    max_hold: int = 18,
+) -> Path:
+    if end_frame <= start_frame:
+        raise ValueError("end_frame must be greater than start_frame")
+    frame_count = end_frame - start_frame
+    start_seconds = start_frame / FPS
+    duration = frame_count / FPS
+    index = FeatureIndex(feature_path)
+    matcher = TemporalMatcher(
+        index,
+        top_k=top_k,
+        cooldown_frames=cooldown_frames,
+        cooldown_penalty=cooldown_penalty,
+        hysteresis_penalty=hysteresis_penalty,
+        max_hold=max_hold,
+    )
+    cache = TileCache(data_dir)
+    radar = RadarMap(geojson_path)
+    samples_dir.mkdir(parents=True, exist_ok=True)
+    output_video.parent.mkdir(parents=True, exist_ok=True)
+    sample_offsets = set(np.linspace(0, frame_count - 1, 5, dtype=int).tolist())
+
+    decoder_command = [
+        "ffmpeg", "-loglevel", "error", "-ss", f"{start_seconds:.6f}", "-i", str(source_video),
+        "-t", f"{duration:.6f}", "-vf", "fps=30,scale=640:480:force_original_aspect_ratio=decrease,pad=640:480:(ow-iw)/2:(oh-ih)/2",
+        "-f", "rawvideo", "-pix_fmt", "rgb24", "-",
+    ]
+    encoder_command = [
+        "ffmpeg", "-y", "-loglevel", "warning",
+        "-f", "rawvideo", "-pix_fmt", "rgb24", "-s", f"{WIDTH}x{HEIGHT}", "-r", str(FPS), "-i", "-",
+        "-ss", f"{start_seconds:.6f}", "-t", f"{duration:.6f}", "-i", str(source_video),
+        "-map", "0:v:0", "-map", "1:a:0?", "-c:v", "libx264", "-preset", "medium", "-crf", "18",
+        "-pix_fmt", "yuv420p", "-c:a", "aac", "-b:a", "192k", "-shortest", "-movflags", "+faststart", str(output_video),
+    ]
+    decoder = subprocess.Popen(decoder_command, stdout=subprocess.PIPE)
+    encoder = subprocess.Popen(encoder_command, stdin=subprocess.PIPE)
+    if decoder.stdout is None or encoder.stdin is None:
+        raise RuntimeError("could not open FFmpeg pipes")
+
+    title_font, label_font = _font(32, True), _font(17, True)
+    value_font, small_font = _font(27, True), _font(14)
+    unique: set[int] = set()
+    seen_provinces: set[str] = set()
+    previous_locations: list[tuple[float, float] | None] = [None] * 16
+    travelled = 0.0
+    try:
+        for offset in range(frame_count):
+            data = _read_exact(decoder.stdout, 640 * 480 * 3)
+            if len(data) != 640 * 480 * 3:
+                raise RuntimeError(f"source ended after {offset} of {frame_count} requested frames")
+            original = Image.fromarray(np.frombuffer(data, dtype=np.uint8).reshape(480, 640, 3))
+            queries, _ = _queries(original, index.contrast)
+            absolute_frame = start_frame + offset
+            result = matcher.match(queries, absolute_frame)
+            selected = result.indices
+
+            canvas = Image.new("RGB", (WIDTH, HEIGHT), DARK)
+            for cell, tile_index in enumerate(selected):
+                row, col = divmod(cell, 4)
+                canvas.paste(cache.get(str(index.paths[tile_index])), (28 + col * 256, 28 + row * 256))
+                location = (float(index.lons[tile_index]), float(index.lats[tile_index]))
+                if previous_locations[cell] is not None and previous_locations[cell] != location:
+                    travelled += haversine_km(previous_locations[cell], location)
+                previous_locations[cell] = location
+                unique.add(int(index.tile_ids[tile_index]))
+                seen_provinces.add(str(index.provinces[tile_index]))
+
+            draw = ImageDraw.Draw(canvas)
+            draw.rectangle((1072, 28, 1892, 1052), fill=PANEL)
+            draw.text((1100, 52), "BAD APPLE!! // CHINA EARTH MATCH", font=title_font, fill=WHITE)
+            draw.text((1100, 100), "ORIGINAL FRAME", font=label_font, fill=MUTED)
+            draw.text((1505, 100), "PIXEL DIFFERENCE", font=label_font, fill=MUTED)
+            original_panel = _fit(original, (370, 208))
+            canvas.paste(original_panel, (1100, 130))
+
+            target_grid = _blocks_to_image(result.target)
+            matched_grid = _blocks_to_image(result.matched)
+            diff = np.abs(target_grid - matched_grid)
+            diff_rgb = np.zeros((64, 64, 3), dtype=np.uint8)
+            diff_rgb[..., 0] = np.clip(diff * 255 * 2.2, 0, 255).astype(np.uint8)
+            diff_rgb[..., 1] = np.clip(diff * 105 * 2.2, 0, 255).astype(np.uint8)
+            diff_panel = Image.new("RGB", (370, 208))
+            diff_square = Image.fromarray(diff_rgb).resize((208, 208), Image.Resampling.NEAREST)
+            diff_panel.paste(diff_square, (81, 0))
+            canvas.paste(diff_panel, (1505, 130))
+
+            draw = ImageDraw.Draw(canvas)
+            draw.text((1100, 373), "CHINA ALBERS // ACTIVE TILE RADAR", font=label_font, fill=MUTED)
+            canvas.paste(radar.render(index.lons[selected], index.lats[selected], absolute_frame), (1100, 405))
+
+            stat_x = 1520
+            stats = [
+                ("MATCH %", f"{max(0.0, 100.0 * (1.0 - result.mean_absolute_error)):.1f}%"),
+                ("MEAN ALTITUDE", f"{np.mean(index.elevations[selected]):,.0f} m"),
+                ("KM TRAVELLED", f"{travelled:,.0f}"),
+                ("FRAME", f"{absolute_frame:05d}"),
+                ("UNIQUE PLACES", f"{len(unique):,}"),
+                ("PROVINCES / 34", f"{len(seen_provinces)} / 34"),
+            ]
+            for stat_number, (label, value) in enumerate(stats):
+                y = 405 + stat_number * 82
+                draw.text((stat_x, y), label, font=small_font, fill=MUTED)
+                draw.text((stat_x, y + 23), value, font=value_font, fill=WHITE if stat_number else ORANGE)
+            draw.text((1100, 731), "LIVE MATCH PARAMETERS", font=label_font, fill=MUTED)
+            parameter_lines = (
+                f"TOP-K {top_k}    COOLDOWN {cooldown_frames:.0f}f    MAX HOLD {max_hold}f",
+                f"GLOBAL STRETCH {index.contrast[0]:.1f} — {index.contrast[1]:.1f}",
+                "ESRI WORLD IMAGERY + AWS TERRARIUM ELEVATION",
+                "4 × 4 TILES  •  WGS-84 INPUT  •  CHINA ALBERS HUD",
+            )
+            for line_number, line in enumerate(parameter_lines):
+                draw.text((1100, 767 + line_number * 29), line, font=small_font, fill=WHITE if line_number < 2 else MUTED)
+            draw.rectangle((1100, 920, 1864, 922), fill=ORANGE)
+            draw.text((1100, 944), "REAL SATELLITE LOCATIONS • 30 FPS • FRAME-SYNCHRONIZED AUDIO", font=small_font, fill=WHITE)
+            draw.text((1100, 980), "Prototype library: {:,} tiles".format(len(index.features)), font=small_font, fill=MUTED)
+
+            if offset in sample_offsets:
+                sample = samples_dir / f"frame_{absolute_frame:05d}.png"
+                canvas.save(sample, optimize=True)
+                print(f"sample {sample}", flush=True)
+            encoder.stdin.write(np.asarray(canvas, dtype=np.uint8).tobytes())
+            if (offset + 1) % 15 == 0 or offset + 1 == frame_count:
+                print(f"render {offset + 1}/{frame_count}", flush=True)
+    except BaseException:
+        decoder.stdout.close()
+        try:
+            encoder.stdin.close()
+        except OSError:
+            pass
+        for process in (decoder, encoder):
+            if process.poll() is None:
+                process.terminate()
+            process.wait()
+        output_video.unlink(missing_ok=True)
+        raise
+    decoder.stdout.close()
+    try:
+        encoder.stdin.close()
+    except OSError:
+        pass
+    decoder_status = decoder.wait()
+    encoder_status = encoder.wait()
+    if decoder_status != 0 or encoder_status != 0:
+        raise RuntimeError(f"FFmpeg failed: decoder={decoder_status}, encoder={encoder_status}")
+    print(f"rendered {output_video}")
+    return output_video

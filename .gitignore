@@ -1,0 +1,9 @@
+.venv/
+__pycache__/
+.pytest_cache/
+*.egg-info/
+data/
+output/*
+!output/prototype_900_1050.mp4
+!output/samples/
+!output/samples/*.png

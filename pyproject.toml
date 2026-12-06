@@ -1,0 +1,26 @@
+[build-system]
+requires = ["setuptools>=75"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "badapple-china"
+version = "0.1.0"
+description = "Match Bad Apple!! frames to real Chinese satellite imagery"
+requires-python = ">=3.11"
+dependencies = [
+  "aiohttp>=3.10",
+  "numpy>=2.0",
+  "Pillow>=11.0",
+  "pyproj>=3.7",
+  "yt-dlp>=2025.1.0",
+]
+
+[project.optional-dependencies]
+faiss = ["faiss-cpu>=1.9; python_version < '3.14'"]
+dev = ["pytest>=8.0"]
+
+[project.scripts]
+badapple-china = "badapple_china.cli:main"
+
+[tool.setuptools.packages.find]
+include = ["badapple_china*"]
