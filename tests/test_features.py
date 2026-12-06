@@ -3,7 +3,6 @@ import io
 import numpy as np
 from PIL import Image
 
-from badapple_china import render
 from badapple_china.catalog import backfill_image_blobs, connect
 from badapple_china.features import (
     BRIGHT,
@@ -20,7 +19,7 @@ from badapple_china.features import (
     select_neutral_bright,
 )
 from badapple_china.matcher import FeatureIndex
-from badapple_china.render import LEVELS_LUT, TileCache
+from badapple_china.render import TileCache
 
 
 def make_catalog(data_dir):
@@ -64,7 +63,7 @@ def test_shifted_crops_strict_pool_and_d4(tmp_path):
         "edge": 10,
     }
     blob_image = TileCache(data_dir).get("tiles/does-not-exist.png", tile_id=2)
-    assert np.asarray(blob_image).mean() == LEVELS_LUT[120]
+    assert np.asarray(blob_image).mean() == 120  # raw pixels, no color grade
 
     output = data_dir / "features.npz"
     build_features(data_dir, output, augment_d4=True)
@@ -98,47 +97,39 @@ def test_solid_caps_keep_darkest_and_limit_bright(tmp_path):
     assert kinds.count(EDGE) == 10
 
 
-def test_neutral_bright_selection_uses_strict_warmth_when_enough():
+def test_neutral_bright_selection_is_strict_and_ranks_whitest():
     candidates = np.arange(1000)
-    warmth = np.where(candidates < 500, 5.0, 70.0).astype(np.float32)
-    means = np.full(1000, 200.0, dtype=np.float32)
-    kept, cap, strict = select_neutral_bright(candidates, means, warmth)
-    assert strict == 500 and cap == 16.0
-    assert len(kept) == 500 and kept.max() < 500
+    chroma = np.where(candidates < 300, 6.0, 40.0).astype(np.float32)
+    chroma[290:300] = 21.9  # just inside the cap
+    chroma[300:310] = 22.0  # exactly at the cap is rejected
+    means = np.linspace(180.0, 230.0, 1000).astype(np.float32)
+    kept, passing = select_neutral_bright(candidates, means, chroma, maximum=800)
+    assert passing == 300
+    assert len(kept) == 300 and kept.max() < 300  # no relaxation, even though fewer than 400 pass
+    trimmed, _ = select_neutral_bright(candidates, means, chroma, maximum=50)
+    assert len(trimmed) == 50
+    assert np.all(np.diff(means[np.sort(trimmed)]) > 0)
+    assert means[trimmed].min() > np.median(means[kept])  # the whitest views win the trim
 
 
-def test_neutral_bright_selection_relaxes_just_enough():
-    candidates = np.arange(1000)
-    warmth = np.concatenate([np.full(100, 4.0), np.linspace(18.0, 80.0, 900)]).astype(np.float32)
-    means = np.full(1000, 200.0, dtype=np.float32)
-    kept, cap, strict = select_neutral_bright(candidates, means, warmth)
-    assert strict == 100
-    assert len(kept) == 600
-    assert np.isclose(cap, np.sort(warmth)[599])
-    assert warmth[kept].max() <= cap
-
-
-def test_extracted_warmth_separates_neutral_and_cream_tiles():
+def test_extracted_chroma_rejects_peach_and_mint_tints():
     def encode(color):
         buffer = io.BytesIO()
         Image.new("RGB", (256, 256), color).save(buffer, format="PNG")
         return buffer.getvalue()
 
-    _, _, neutral, _ = extract_tile_views(encode((220, 220, 220)))
-    _, _, cream, flat = extract_tile_views(encode((235, 205, 150)))
-    assert np.all(np.abs(neutral) < 1.0)
-    assert np.all(cream > 60.0)
-    assert np.all(flat < 1.0)  # a blank tile has no texture
-
-
-def test_display_curve_is_soft_s_curve():
-    lut = LEVELS_LUT[:256]
-    assert lut[10] == 0 and lut[235] == 255
-    assert all(a <= b for a, b in zip(lut, lut[1:]))
-    # Highlights and shadows roll off instead of clipping: neighbouring tones stay distinct.
-    assert lut[220] < 255 and lut[225] < lut[230] < lut[235]
-    assert lut[25] > 0 and lut[20] < lut[25] < lut[30]
-    assert lut[122] - lut[110] > 12  # mid-tone slope is above 1
+    chroma = {
+        name: extract_tile_views(encode(color))[2]
+        for name, color in {
+            "neutral": (220, 220, 220),
+            "mint": (205, 232, 222),
+            "peach": (235, 205, 150),
+        }.items()
+    }
+    assert np.all(chroma["neutral"] < 1.0)
+    assert np.all(chroma["mint"] >= 22.0)  # a visible mint cast is now excluded
+    assert np.all(chroma["peach"] > 60.0)
+    assert np.all(extract_tile_views(encode((200, 200, 200)))[3] < 1.0)  # blank tile: no texture
 
 
 def test_crop_geometry():
@@ -149,8 +140,7 @@ def test_crop_geometry():
     assert crop_box(5, 512) == (96, 96, 416, 416)
 
 
-def test_displayed_crop_and_transform_match_descriptor(tmp_path, monkeypatch):
-    monkeypatch.setattr(render, "LEVELS_LUT", list(range(256)) * 3)
+def test_displayed_crop_and_transform_match_descriptor(tmp_path):
     data_dir = tmp_path / "data"
     data_dir.mkdir()
     connect(data_dir / "catalog.sqlite3").close()

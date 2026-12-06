@@ -95,20 +95,18 @@ def test_edge_cells_pick_exact_best_without_cooldown(tmp_path):
         assert result.mean_absolute_error < 1e-6
 
 
-def test_edge_binary_rerank_beats_lower_l2(tmp_path):
+def test_edge_cells_use_plain_exact_l2_not_binary_match(tmp_path):
     binary_exact = split_views(0.49, 0.51)  # perfect binary match, worse L2
     lower_l2 = split_views(0.0, 1.0).reshape(16, 16).copy()
     lower_l2[0, :8] = to_view(0.6)  # 8 binary mismatches, much lower L2
     views = np.stack([binary_exact, lower_l2.reshape(256)])
-    index = write_index(tmp_path / "rerank.npz", views, np.full(2, EDGE, dtype=np.uint8), augment_d4=False)
+    index = write_index(tmp_path / "l2.npz", views, np.full(2, EDGE, dtype=np.uint8), augment_d4=False)
     query = np.zeros((16, 16), dtype=np.float32)
     query[:, 8:] = 1.0
     queries = np.repeat(query.reshape(1, 256), 16, axis=0)
-    candidates = index.search_edge(queries[:1], 32)[1][0]
-    l2_order = [int(index.tile_ids[candidate]) for candidate in candidates]
-    assert l2_order[0] == 1  # plain L2 would choose the lower-L2 tile
     result = TemporalMatcher(index, edge_candidates=32).match(queries, 0)
-    assert np.all(index.tile_ids[result.indices] == 0)
+    assert np.all(index.tile_ids[result.indices] == 1)  # the lower-L2 tile wins
+    assert result.edge_cells.all()
 
 
 def test_ivf_scalar_quantizer_backend(tmp_path, monkeypatch):

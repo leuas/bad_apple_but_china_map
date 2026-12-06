@@ -12,7 +12,6 @@ IVF_NPROBE = 48
 IVF_MIN_DESCRIPTORS = 100_000
 EDGE_CANDIDATES = 32
 MAX_SOLID_SEARCH_K = 4096
-BINARY_THRESHOLD = 0.5
 MIDTONE_RANGE = (0.15, 0.85)
 
 
@@ -22,6 +21,7 @@ class MatchResult:
     mean_absolute_error: float
     target: np.ndarray
     matched: np.ndarray
+    edge_cells: np.ndarray
 
 
 class Mapped:
@@ -77,7 +77,7 @@ class FeatureIndex:
                 else np.zeros(len(edge_base), dtype=np.uint8),
             ]
         )
-        self.contrast = bundle["contrast"]
+        self.binary_threshold = float(bundle["binary_threshold"][0])
         self.tile_ids = Mapped(bundle["tile_ids"], self.base_of)
         self.paths = Mapped(bundle["paths"], self.base_of)
         self.lons = Mapped(bundle["lons"], self.base_of)
@@ -153,7 +153,7 @@ class FeatureIndex:
 
 
 class TemporalMatcher:
-    """Edge cells: Top-32 L2 then binary re-rank. Solid cells: Top-K with cooldown/hold."""
+    """Edge cells: exact-L2 Top-1 of the IVF-SQ Top-32. Solid cells: Top-K with cooldown/hold."""
 
     def __init__(
         self,
@@ -207,12 +207,11 @@ class TemporalMatcher:
         return edge
 
     def _rerank_edge(self, query: np.ndarray, candidates: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
-        """Order Top-N L2 candidates by binary pixel match %, ties by exact float L2."""
+        """Order approximate Top-N candidates by exact float L2 (removes SQ error)."""
         valid = candidates[candidates >= 0]
         exact = self.index.features_of(valid)
         l2 = np.mean((exact - query[None, :]) ** 2, axis=1)
-        binary = np.mean((exact > BINARY_THRESHOLD) == (query[None, :] > BINARY_THRESHOLD), axis=1)
-        order = np.lexsort((l2, -binary))
+        order = np.argsort(l2, kind="stable")
         return valid[order], l2[order]
 
     def match(self, queries: np.ndarray, frame_number: int) -> MatchResult:
@@ -288,7 +287,7 @@ class TemporalMatcher:
                 if not is_edge and self.hold[cell] >= self.max_hold:
                     cost = cost + (ids == previous) * (0.25 + 0.02 * (self.hold[cell] - self.max_hold))
             if is_edge:
-                # The binary re-rank order is authoritative; never reshuffle edges stochastically.
+                # Candidates are already ordered by exact L2; never reshuffle edges stochastically.
                 choice = 0
             else:
                 shortlist = np.argsort(cost)[: min(6, len(cost))]
@@ -309,4 +308,4 @@ class TemporalMatcher:
             used_this_frame.add(picked_physical)
         matched = self.index.features_of(selected).reshape(4, 4, 16, 16)
         target = queries.reshape(4, 4, 16, 16)
-        return MatchResult(selected, float(np.mean(np.abs(target - matched))), target, matched)
+        return MatchResult(selected, float(np.mean(np.abs(target - matched))), target, matched, edge_cells)

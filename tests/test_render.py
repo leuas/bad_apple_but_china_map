@@ -8,7 +8,8 @@ from PIL import Image
 
 from badapple_china.catalog import connect
 from badapple_china.features import build_features
-from badapple_china.render import render_clip
+from badapple_china.matcher import MatchResult
+from badapple_china.render import cell_metrics, render_clip
 
 pytestmark = pytest.mark.skipif(shutil.which("ffmpeg") is None, reason="ffmpeg is required")
 
@@ -69,3 +70,23 @@ def test_render_clip_smoke(tmp_path):
     assert len(list(samples.glob("*.png"))) == 5
     with Image.open(next(samples.glob("*.png"))) as frame:
         assert frame.size == (1920, 1080)
+
+
+def test_cell_metrics_use_one_fixed_threshold():
+    target = np.zeros((16, 256), dtype=np.float32)
+    target[8:] = 1.0  # eight dark cells, eight bright cells
+    matched = target.copy()
+    matched[0, :64] = 0.6  # 25% of one dark cell crosses T=128 (0.6*255=153)
+    matched[8, :] = 0.4  # a bright cell stays below T=128 everywhere
+    edge = np.zeros(16, dtype=bool)
+    edge[15] = True
+    result = MatchResult(
+        np.zeros(16, dtype=np.int64), 0.0, target.reshape(4, 4, 16, 16), matched.reshape(4, 4, 16, 16), edge
+    )
+    binary, raw_mae, types = cell_metrics(result, 128.0)
+    assert np.isclose(binary[0], 0.75)
+    assert np.isclose(binary[8], 0.0)
+    assert np.isclose(raw_mae[0], 0.25 * 0.6 * 255.0)
+    assert np.isclose(raw_mae[8], 0.6 * 255.0)
+    assert types[0] == 0 and types[8] == 1 and types[15] == 2
+    assert binary[3] == 1.0 and raw_mae[3] == 0.0

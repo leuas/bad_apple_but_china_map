@@ -11,11 +11,14 @@ An end-to-end Python pipeline that recreates **Bad Apple!!** at 30 fps with a 4�
 | Strict 60k | 60,000 tiles, 65k descriptors | 92.1% | [video](output/prototype_60k_900_1050.mp4) |
 | Shifted crops | 60,000 tiles, 500k descriptors | **95.2%** | [video](output/prototype_crops_900_1050.mp4) |
 | IVF-SQ + re-rank | 60,000 tiles, 1.19M descriptors | 94.5% | [video](output/prototype_ivf_900_1050.mp4) |
-| S-curve + texture filter (current) | same index, textureless solids removed | 94.5% | [video](output/prototype_scurve_900_1050.mp4) |
+| S-curve + texture filter | same index, textureless solids removed | 94.5% (MAE-based) | [video](output/prototype_scurve_900_1050.mp4) |
+| Raw imagery + exact L2 (current) | same library, chroma-filtered solids, no color grade | **97.2%** (binary, T=118) | [video](output/prototype_raw_900_1050.mp4) |
 
-| Shifted crops | IVF-SQ + re-rank | S-curve (current) |
-| --- | --- | --- |
-| ![Crops frame 974](output/samples_crops/frame_00974.png) | ![IVF frame 974](output/samples_ivf/frame_00974.png) | ![S-curve frame 974](output/samples_scurve/frame_00974.png) |
+| S-curve | Raw imagery (current) |
+| --- | --- |
+| ![S-curve frame 974](output/samples_scurve/frame_00974.png) | ![Raw frame 974](output/samples_raw/frame_00974.png) |
+
+Match % through the S-curve build is MAE-based; the raw build reports binary silhouette agreement at one fixed grayscale threshold, so the two are not directly comparable.
 
 ## Phase 1 (the current stopping point)
 
@@ -52,8 +55,8 @@ Use `python -m badapple_china.cli <command> --help` for all controls. `render` e
 1. Province-level WGS-84 boundaries come from Aliyun DataV's China administrative-boundary GeoJSON. A deterministic sampler keeps every tile center inside one of those province geometries. Seventy-two percent of proposals target high-contrast coastlines, Qinghai/Namtso/Poyang lakes, Taklamakan edges, and Tianshan/Tibet glaciers; the remainder provides country-wide coverage.
 2. Esri World Imagery uses public XYZ-equivalent REST tiles. The 60k sampler uses zoom 11–13 with exact 60% shore/coast/island, 20% dark water/forest, and 20% snow/salt/desert weighting while guaranteeing all 34 provinces. `aiohttp` requests are globally rate-limited, retried with backoff, atomically cached, and recorded as JPEG BLOBs in WAL-mode SQLite. Re-running `scrape` resumes incomplete/error rows.
 3. AWS Open Data Terrarium elevation tiles are cached at zoom 8 and sampled at each satellite tile center. Terrarium decoding is `R*256 + G + B/256 - 32768` metres.
-4. Every satellite tile contributes its full view plus, when `p05 < 70` or `p95 > 165`, nine 160×160 shifted crops (offsets 0/48/96, 1.6× display upscale). Each 16×16 grayscale view is classified before indexing: solid-dark (`mean < 60`, `std < 30`), solid-bright (`mean > 180`, `std < 32`), or edge (`p95 − p05 > 65`). Views are capped (25% bright, 15% dark, remaining edge, round-robin across coarse shape signatures), D4-expanded at load, and matched with FAISS on the fixed `[25, 195] → [0, 1]` range. Displayed tiles use one global `[20, 205] → [0, 255]` levels curve.
-5. Solid target cells (`std < 0.1`) use 40 distinct physical Top-K candidates, cooldown, and a maximum hold so backgrounds remain varied. Edge target cells use exact Top-K 1 with no cooldown. Matching uses FAISS `IndexFlatL2` up to 500,000 descriptors and `IndexIVFFlat` above that.
+4. Every satellite tile contributes its full view plus, when `p05 < 70` or `p95 > 165`, nine 160×160 shifted crops (offsets 0/48/96, 1.6× display upscale). Each raw 16×16 grayscale view is classified before indexing: solid-dark (`mean < 60`, `std < 30`), solid-bright (`mean > 178`, `std < 32`, RGB channel spread `< 22`), or edge (`p95 − p05 > 65`). Solid views with native texture `std < 4` (blank cloud / missing imagery) are excluded. The index keeps the 1,500 darkest solid-dark views, up to 800 neutral-white solid-bright views (1×), and every edge view expanded 8× by D4. Descriptors are raw `[0, 255] → [0, 1]`. Satellite pixels are displayed unmodified (no brightness, contrast, or colour grade).
+5. Solid target cells (`std < 0.1`) use 40 distinct physical Top-K candidates from an exact flat index, with cooldown and a maximum hold so backgrounds stay varied. Edge target cells take the Top-32 from a FAISS `IndexIVFScalarQuantizer` (QT_8bit, 1024 lists, nprobe 48), re-rank them by exact float L2, and use Top-1 with no cooldown. HUD MATCH % and the orange Pixel Difference panel use one fixed global grayscale threshold (the midpoint of the mean solid-dark and solid-bright views).
 6. Python produces complete RGB frames and writes them directly to FFmpeg stdin. FFmpeg takes the matching time slice of the original audio as its second input.
 
 ## Phase 2 (only after visual approval)

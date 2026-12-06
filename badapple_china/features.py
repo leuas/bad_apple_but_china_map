@@ -10,14 +10,15 @@ import numpy as np
 from PIL import Image
 from tqdm import tqdm
 
-LUMINANCE_LOW = 35.0
-LUMINANCE_HIGH = 195.0
+LUMINANCE_LOW = 0.0
+LUMINANCE_HIGH = 255.0
 CROP_SIZE = 160
 CROP_OFFSETS = (0, 48, 96)
-SCHEMA_VERSION = 5
+SCHEMA_VERSION = 6
 CLASS_NAMES = ("rejected", "solid_dark", "solid_bright", "edge")
 DARK, BRIGHT, EDGE = 1, 2, 3
-WARMTH_CAP = 16.0
+CHROMA_CAP = 22.0
+DEFAULT_BINARY_THRESHOLD = 128.0
 MIN_TEXTURE_STD = 4.0
 
 
@@ -77,8 +78,8 @@ def _gray16(gray: Image.Image) -> np.ndarray:
 def extract_tile_views(data: bytes) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray] | None:
     """Return the full view plus nine shifted crops for tiles with useful extremes.
 
-    Besides the 16x16 views and crop numbers, returns each view's warmth
-    (mean(R) - mean(B), 0..255) and native-resolution grayscale texture std.
+    Besides the 16x16 views and crop numbers, returns each view's chroma
+    (max - min of its mean R, G, B on 0..255) and native-resolution grayscale texture std.
     """
     try:
         with Image.open(io.BytesIO(data)) as image:
@@ -87,15 +88,16 @@ def extract_tile_views(data: bytes) -> tuple[np.ndarray, np.ndarray, np.ndarray,
         return None
     gray = rgb.convert("L")
 
-    def warmth(box: tuple[int, int, int, int]) -> float:
+    def chroma(box: tuple[int, int, int, int]) -> float:
         small = np.asarray(rgb.crop(box).resize((16, 16), Image.Resampling.BOX), dtype=np.float32)
-        return float(small[..., 0].mean() - small[..., 2].mean())
+        channel_means = small.reshape(-1, 3).mean(axis=0)
+        return float(channel_means.max() - channel_means.min())
 
     def texture(box: tuple[int, int, int, int]) -> float:
         return float(np.asarray(gray.crop(box), dtype=np.float32).std())
 
     views = [_gray16(gray)]
-    warmths = [warmth(crop_box(0, rgb.width))]
+    chromas = [chroma(crop_box(0, rgb.width))]
     textures = [texture(crop_box(0, rgb.width))]
     crops = [0]
     p05, p95 = np.percentile(views[0], [5.0, 95.0])
@@ -103,13 +105,13 @@ def extract_tile_views(data: bytes) -> tuple[np.ndarray, np.ndarray, np.ndarray,
         for crop in range(1, 10):
             box = crop_box(crop, rgb.width)
             views.append(_gray16(gray.crop(box)))
-            warmths.append(warmth(box))
+            chromas.append(chroma(box))
             textures.append(texture(box))
             crops.append(crop)
     return (
         np.stack(views),
         np.asarray(crops, dtype=np.uint8),
-        np.asarray(warmths, dtype=np.float32),
+        np.asarray(chromas, dtype=np.float32),
         np.asarray(textures, dtype=np.float32),
     )
 
@@ -127,7 +129,7 @@ def _tile_bytes(db: sqlite3.Connection, row: sqlite3.Row, data_dir: Path) -> byt
 def collect_views(
     data_dir: Path, workers: int | None = None
 ) -> tuple[list[sqlite3.Row], np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
-    """Read every tile once; return rows, views, view->row, crops, warmth, and texture std."""
+    """Read every tile once; return rows, views, view->row, crops, chroma, and texture std."""
     db = sqlite3.connect(data_dir / "catalog.sqlite3")
     db.row_factory = sqlite3.Row
     rows = db.execute(
@@ -141,7 +143,7 @@ def collect_views(
     view_blocks: list[np.ndarray] = []
     row_blocks: list[np.ndarray] = []
     crop_blocks: list[np.ndarray] = []
-    warmth_blocks: list[np.ndarray] = []
+    chroma_blocks: list[np.ndarray] = []
     texture_blocks: list[np.ndarray] = []
     batch_size = 1000
     with ProcessPoolExecutor(max_workers=workers) as pool, tqdm(
@@ -154,10 +156,10 @@ def collect_views(
                 if extracted is None:
                     print(f"skip corrupt tile {row['id']}")
                     continue
-                views, crops, warmth, texture = extracted
+                views, crops, chroma, texture = extracted
                 view_blocks.append(views)
                 crop_blocks.append(crops)
-                warmth_blocks.append(warmth)
+                chroma_blocks.append(chroma)
                 texture_blocks.append(texture)
                 row_blocks.append(np.full(len(views), len(valid_rows), dtype=np.int32))
                 valid_rows.append(row)
@@ -168,7 +170,7 @@ def collect_views(
         np.concatenate(view_blocks),
         np.concatenate(row_blocks),
         np.concatenate(crop_blocks),
-        np.concatenate(warmth_blocks),
+        np.concatenate(chroma_blocks),
         np.concatenate(texture_blocks),
     )
 
@@ -176,39 +178,28 @@ def collect_views(
 def select_neutral_bright(
     candidates: np.ndarray,
     means: np.ndarray,
-    warmth: np.ndarray,
-    cap: float = WARMTH_CAP,
-    minimum: int = 400,
-    relaxed_count: int = 600,
+    chroma: np.ndarray,
+    cap: float = CHROMA_CAP,
     maximum: int = 800,
-) -> tuple[np.ndarray, float, int]:
-    """Choose neutral-white solid views; returns indices, effective warmth cap, and strict passes.
+) -> tuple[np.ndarray, int]:
+    """Keep neutral-white solid views whose RGB channel spread is below ``cap``.
 
-    Views must satisfy warmth < cap. If fewer than ``minimum`` do, the cap is raised
-    just far enough to admit ``relaxed_count`` views. Survivors are ranked by whiteness
-    minus a warmth penalty and trimmed to ``maximum``.
+    Returns the selected indices (whitest first, trimmed to ``maximum``) and the number
+    of views that passed the chroma filter. There is no relaxation: a tinted tile is
+    never admitted just because the library is small.
     """
     if len(candidates) == 0:
-        return candidates, cap, 0
-    candidate_warmth = warmth[candidates]
-    strict = int(np.sum(candidate_warmth < cap))
-    effective_cap = cap
-    if strict < minimum:
-        take = min(relaxed_count, len(candidates))
-        effective_cap = float(np.sort(candidate_warmth)[take - 1])
-        keep = candidate_warmth <= effective_cap
-    else:
-        keep = candidate_warmth < cap
-    kept = candidates[keep]
-    score = means[kept] - 4.0 * np.abs(warmth[kept])
-    ranked = kept[np.argsort(-score, kind="stable")]
-    return np.sort(ranked[:maximum]), effective_cap, strict
+        return candidates, 0
+    passing = candidates[chroma[candidates] < cap]
+    score = means[passing] - 2.0 * chroma[passing]
+    ranked = passing[np.argsort(-score, kind="stable")]
+    return np.sort(ranked[:maximum]), len(passing)
 
 
 def select_views(
     classes: np.ndarray,
     means: np.ndarray,
-    warmth: np.ndarray,
+    chroma: np.ndarray,
     texture: np.ndarray,
     dark_views: int = 1500,
     bright_views: int = 800,
@@ -225,11 +216,10 @@ def select_views(
     dark_pool = dark_all[textured[dark_all]]
     bright_pool = bright_all[textured[bright_all]]
     darkest = dark_pool[np.argsort(means[dark_pool], kind="stable")[:dark_views]]
-    bright, cap, strict = select_neutral_bright(bright_pool, means, warmth, maximum=bright_views)
+    bright, strict = select_neutral_bright(bright_pool, means, chroma, maximum=bright_views)
     edge = np.flatnonzero(classes == EDGE)
     info = {
-        "warmth_cap": cap,
-        "bright_strict_passes": float(strict),
+        "bright_chroma_passes": float(strict),
         "textureless_dark_excluded": float(len(dark_all) - len(dark_pool)),
         "textureless_bright_excluded": float(len(bright_all) - len(bright_pool)),
     }
@@ -243,6 +233,7 @@ def write_feature_bundle(
     metadata: dict[str, np.ndarray],
     physical_tiles: int,
     augment_d4: bool = True,
+    binary_threshold: float = DEFAULT_BINARY_THRESHOLD,
 ) -> None:
     """Persist base views. Edge views expand 8x at load; solid views remain 1x."""
     output.parent.mkdir(parents=True, exist_ok=True)
@@ -253,6 +244,7 @@ def write_feature_bundle(
         augment_d4=np.asarray([augment_d4], dtype=np.bool_),
         contrast=np.asarray([LUMINANCE_LOW, LUMINANCE_HIGH], dtype=np.float32),
         base_tile_count=np.asarray([physical_tiles], dtype=np.int64),
+        binary_threshold=np.asarray([binary_threshold], dtype=np.float32),
         schema_version=np.asarray([SCHEMA_VERSION], dtype=np.int64),
         **metadata,
     )
@@ -266,35 +258,35 @@ def _print_pool(title: str, classes: np.ndarray, total_views: int, tiles: int) -
     return counts
 
 
-def _print_warmth(classes: np.ndarray, warmth: np.ndarray, means: np.ndarray) -> None:
+def _print_chroma(classes: np.ndarray, chroma: np.ndarray) -> None:
     bright = np.flatnonzero(classes == BRIGHT)
     if len(bright) == 0:
-        print("warmth: no solid-bright candidates")
+        print("chroma: no solid-bright candidates")
         return
-    values = warmth[bright]
+    values = chroma[bright]
     quantiles = np.percentile(values, [5, 25, 50, 75, 95])
     print(
-        "solid-bright R-B warmth percentiles (5/25/50/75/95): "
+        "solid-bright RGB-spread (max-min of mean R,G,B) percentiles (5/25/50/75/95): "
         + " / ".join(f"{value:.1f}" for value in quantiles)
     )
-    for cap in (8.0, 12.0, 16.0, 20.0, 30.0):
-        print(f"  warmth < {cap:>4.0f}: {int(np.sum(values < cap)):,} of {len(values):,}")
+    for cap in (8.0, 12.0, 16.0, 22.0, 30.0):
+        print(f"  chroma < {cap:>4.0f}: {int(np.sum(values < cap)):,} of {len(values):,}")
 
 
 def _print_selection_info(info: dict[str, float]) -> None:
     print(
-        f"neutral-bright strict passes={int(info['bright_strict_passes']):,}; effective warmth cap={info['warmth_cap']:.1f}; "
+        f"neutral-bright (chroma<{CHROMA_CAP:.0f}) passes={int(info['bright_chroma_passes']):,}; "
         f"textureless (std<{MIN_TEXTURE_STD:.0f}) excluded: dark={int(info['textureless_dark_excluded']):,}, "
         f"bright={int(info['textureless_bright_excluded']):,}"
     )
 
 
 def diagnose_catalog(data_dir: Path) -> dict[str, int]:
-    rows, views, _, _, warmth, texture = collect_views(data_dir)
+    rows, views, _, _, chroma, texture = collect_views(data_dir)
     classes, means, _ = classify_views(views)
     counts = _print_pool("candidate view pool", classes, len(views), len(rows))
-    _print_warmth(classes, warmth, means)
-    selected, info = select_views(classes, means, warmth, texture)
+    _print_chroma(classes, chroma)
+    selected, info = select_views(classes, means, chroma, texture)
     _print_selection_info(info)
     return counts
 
@@ -306,11 +298,11 @@ def build_features(
     dark_views: int = 1500,
     bright_views: int = 800,
 ) -> Path:
-    rows, views, view_rows, view_crops, warmth, texture = collect_views(data_dir)
+    rows, views, view_rows, view_crops, chroma, texture = collect_views(data_dir)
     classes, means, _ = classify_views(views)
     _print_pool("candidate view pool", classes, len(views), len(rows))
-    _print_warmth(classes, warmth, means)
-    selected, info = select_views(classes, means, warmth, texture, dark_views, bright_views)
+    _print_chroma(classes, chroma)
+    selected, info = select_views(classes, means, chroma, texture, dark_views, bright_views)
     if len(selected) == 0:
         raise RuntimeError("strict view filter rejected every downloaded tile")
     _print_selection_info(info)
@@ -327,11 +319,23 @@ def build_features(
         "provinces": column("province"),
         "elevations": column("elevation_m", np.float32),
         "crops": view_crops[selected],
-        "warmth": warmth[selected],
+        "chroma": chroma[selected],
         "texture": texture[selected],
     }
     physical = len(set(metadata["tile_ids"].tolist()))
-    write_feature_bundle(output, views[selected], classes[selected], metadata, physical, augment_d4)
+    selected_classes, selected_means = classes[selected], means[selected]
+    if np.any(selected_classes == DARK) and np.any(selected_classes == BRIGHT):
+        dark_mean = float(selected_means[selected_classes == DARK].mean())
+        bright_mean = float(selected_means[selected_classes == BRIGHT].mean())
+        threshold = (dark_mean + bright_mean) / 2.0
+        print(
+            f"binary threshold: mean solid_dark {dark_mean:.1f}, mean solid_bright {bright_mean:.1f} "
+            f"-> midpoint {threshold:.1f}"
+        )
+    else:
+        threshold = DEFAULT_BINARY_THRESHOLD
+        print(f"binary threshold: default {threshold:.1f} (needs both solid classes)")
+    write_feature_bundle(output, views[selected], classes[selected], metadata, physical, augment_d4, threshold)
     selected_counts = _print_pool("selected base views", classes[selected], len(selected), physical)
     multiplier = 8 if augment_d4 else 1
     descriptors = selected_counts["solid_dark"] + selected_counts["solid_bright"] + selected_counts["edge"] * multiplier

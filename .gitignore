@@ -22,3 +22,6 @@ output/*
 !output/prototype_scurve_900_1050.mp4
 !output/samples_scurve/
 !output/samples_scurve/*.png
+!output/prototype_raw_900_1050.mp4
+!output/samples_raw/
+!output/samples_raw/*.png

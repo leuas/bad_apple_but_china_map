@@ -17,26 +17,7 @@ from .geo import haversine_km
 from .matcher import FeatureIndex, TemporalMatcher
 
 WIDTH, HEIGHT, FPS = 1920, 1080, 30
-DISPLAY_LEVEL_LOW, DISPLAY_LEVEL_HIGH = 10.0, 235.0
-DISPLAY_CURVE_STRENGTH = 0.6
-
-
-def _build_display_lut() -> list[int]:
-    """Wide [10, 235] stretch blended with a smoothstep S-curve.
-
-    The blend keeps mid-tone slope above 1 for contrast while giving shadows and
-    highlights a gentle shoulder (end slope 1 - strength), so terrain texture in
-    snow and dark water is compressed rather than clipped to flat 0/255.
-    """
-    lut = []
-    for value in range(256):
-        t = min(1.0, max(0.0, (value - DISPLAY_LEVEL_LOW) / (DISPLAY_LEVEL_HIGH - DISPLAY_LEVEL_LOW)))
-        smooth = t * t * (3.0 - 2.0 * t)
-        lut.append(int(round(255.0 * ((1.0 - DISPLAY_CURVE_STRENGTH) * t + DISPLAY_CURVE_STRENGTH * smooth))))
-    return lut * 3
-
-
-LEVELS_LUT = _build_display_lut()
+CELL_TYPES = ("solid_dark", "solid_bright", "edge")
 
 ORANGE = (255, 126, 28)
 DARK = (11, 14, 18)
@@ -87,7 +68,7 @@ class TileCache:
             rgb = source.convert("RGB")
             if crop:
                 rgb = rgb.crop(crop_box(crop, rgb.width))
-            image = rgb.resize((256, 256), Image.Resampling.LANCZOS).point(LEVELS_LUT)
+            image = rgb.resize((256, 256), Image.Resampling.LANCZOS)
         if transform >= 4:
             image = image.transpose(Image.Transpose.FLIP_LEFT_RIGHT)
         turns = transform % 4
@@ -184,6 +165,19 @@ def _queries(frame: Image.Image, contrast: np.ndarray) -> tuple[np.ndarray, np.n
     return blocks.reshape(16, 256).astype(np.float32), normalized
 
 
+def cell_metrics(result, threshold: float) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Per-cell binary match fraction, raw [0, 255] MAE, and cell-type index.
+
+    One fixed global grayscale ``threshold`` binarizes target and matched pixels alike.
+    """
+    target = result.target.reshape(16, 256) * 255.0
+    matched = result.matched.reshape(16, 256) * 255.0
+    binary = np.mean((target >= threshold) == (matched >= threshold), axis=1)
+    raw_mae = np.mean(np.abs(target - matched), axis=1)
+    types = np.where(result.edge_cells, 2, np.where(target.mean(axis=1) < threshold, 0, 1))
+    return binary, raw_mae, types
+
+
 def _blocks_to_image(blocks: np.ndarray) -> np.ndarray:
     return blocks.transpose(0, 2, 1, 3).reshape(64, 64)
 
@@ -267,6 +261,11 @@ def render_clip(
     previous_locations: list[tuple[float, float] | None] = [None] * 16
     travelled = 0.0
     match_total = 0.0
+    raw_mae_total = 0.0
+    cell_counts = np.zeros(3)
+    cell_binary = np.zeros(3)
+    cell_mae = np.zeros(3)
+    threshold = index.binary_threshold
     try:
         for offset in range(frame_count):
             data = _read_exact(decoder.stdout, 640 * 480 * 3)
@@ -277,8 +276,15 @@ def render_clip(
             absolute_frame = start_frame + offset
             result = matcher.match(queries, absolute_frame)
             selected = result.indices
-            match_percent = max(0.0, 100.0 * (1.0 - result.mean_absolute_error))
+            binary, raw_mae, cell_types = cell_metrics(result, threshold)
+            match_percent = 100.0 * float(binary.mean())
             match_total += match_percent
+            raw_mae_total += float(raw_mae.mean())
+            for kind in range(3):
+                chosen = cell_types == kind
+                cell_counts[kind] += chosen.sum()
+                cell_binary[kind] += binary[chosen].sum()
+                cell_mae[kind] += raw_mae[chosen].sum()
 
             canvas = Image.new("RGB", (WIDTH, HEIGHT), DARK)
             for cell, tile_index in enumerate(selected):
@@ -309,10 +315,10 @@ def render_clip(
 
             target_grid = _blocks_to_image(result.target)
             matched_grid = _blocks_to_image(result.matched)
-            diff = np.abs(target_grid - matched_grid)
+            # Orange marks pixels where the fixed-threshold silhouettes disagree.
+            mismatch = (target_grid * 255.0 >= threshold) != (matched_grid * 255.0 >= threshold)
             diff_rgb = np.zeros((64, 64, 3), dtype=np.uint8)
-            diff_rgb[..., 0] = np.clip(diff * 255 * 2.2, 0, 255).astype(np.uint8)
-            diff_rgb[..., 1] = np.clip(diff * 105 * 2.2, 0, 255).astype(np.uint8)
+            diff_rgb[mismatch] = ORANGE
             diff_panel = Image.new("RGB", (370, 208))
             diff_square = Image.fromarray(diff_rgb).resize((208, 208), Image.Resampling.NEAREST)
             diff_panel.paste(diff_square, (81, 0))
@@ -337,8 +343,8 @@ def render_clip(
                 draw.text((stat_x, y + 23), value, font=value_font, fill=WHITE if stat_number else ORANGE)
             draw.text((1100, 731), "LIVE MATCH PARAMETERS", font=label_font, fill=MUTED)
             parameter_lines = (
-                f"SOLID TOP-{solid_top_k} • EDGE TOP-{edge_candidates} + RE-RANK",
-                f"LUMA {index.contrast[0]:.0f}–{index.contrast[1]:.0f} • S-CURVE {DISPLAY_LEVEL_LOW:.0f}–{DISPLAY_LEVEL_HIGH:.0f}",
+                f"SOLID TOP-{solid_top_k} • EDGE EXACT-L2 TOP-1 / {edge_candidates}",
+                f"RAW 0–255 • BINARY T={threshold:.0f} • NO COLOR GRADE",
                 "ESRI IMAGERY • AWS TERRARIUM",
                 f"COOLDOWN {cooldown_frames:.0f}f • HOLD {max_hold}f • IVF-SQ8 • D4",
             )
@@ -382,5 +388,17 @@ def render_clip(
     if decoder_status != 0 or encoder_status != 0:
         raise RuntimeError(f"FFmpeg failed: decoder={decoder_status}, encoder={encoder_status}")
     print(f"rendered {output_video}")
-    print(f"summary average_match={match_total / frame_count:.3f}% unique_places={len(unique):,}")
+    print(
+        f"summary average_binary_match={match_total / frame_count:.3f}% "
+        f"raw_mae={raw_mae_total / frame_count:.2f}/255 unique_places={len(unique):,} "
+        f"binary_threshold={threshold:.1f}"
+    )
+    total_cells = max(1.0, cell_counts.sum())
+    print("summary by cell type: cells  share  binary_match%  raw_MAE[0-255]")
+    for kind, name in enumerate(CELL_TYPES):
+        count = max(1.0, cell_counts[kind])
+        print(
+            f"summary {name:12s} {int(cell_counts[kind]):5d}  {100 * cell_counts[kind] / total_cells:5.1f}%  "
+            f"{100 * cell_binary[kind] / count:7.2f}  {cell_mae[kind] / count:7.2f}"
+        )
     return output_video
