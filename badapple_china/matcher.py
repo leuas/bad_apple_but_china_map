@@ -9,7 +9,9 @@ from .features import (
     BINARY_THRESHOLD,
     EDGE,
     FINE_ANGLES,
+    FINE_PAD,
     FINE_PATCH,
+    FINE_SHIFTS,
     LUMINANCE_HIGH,
     LUMINANCE_LOW,
     SCHEMA_VERSION,
@@ -18,10 +20,11 @@ from .features import (
 )
 
 IVF_LISTS = 1024
-IVF_NPROBE = 96
+IVF_NPROBE = 128
 IVF_MIN_DESCRIPTORS = 100_000
-EDGE_CANDIDATES = 64
-HYBRID_BINARY_WEIGHT = 0.08
+EDGE_CANDIDATES = 128
+STAGE2_TILES = 48
+HYBRID_BINARY_WEIGHT = 0.22  # benchmarked 0.08 / 0.15 / 0.22 on 200 stratified frames
 MAX_SOLID_SEARCH_K = 4096
 MIDTONE_RANGE = (0.15, 0.85)
 
@@ -35,6 +38,20 @@ class MatchResult:
     edge_cells: np.ndarray
     angles: np.ndarray
     fine: np.ndarray
+    shifts: np.ndarray
+
+
+@dataclass(frozen=True)
+class EdgeRanking:
+    """One edge cell's distinct candidate tiles, best (lowest loss) first."""
+
+    descriptors: np.ndarray
+    physical: np.ndarray
+    loss: np.ndarray
+    angles: np.ndarray
+    shifts: np.ndarray  # (x, y) in patch pixels, untransformed window frame
+    patches: np.ndarray | None  # the winning 32x32 uint8 windows (None without stage-2 data)
+    matched: np.ndarray  # (n, 256) 16x16 luminance in [0, 1] of each candidate as displayed
 
 
 class Mapped:
@@ -170,12 +187,15 @@ class FeatureIndex:
 
 
 class TemporalMatcher:
-    """Edge cells: exact-L2 Top-1 of the IVF-SQ Top-32. Solid cells: Top-K with cooldown/hold."""
+    """Edge cells: IVF-SQ shortlist, stage-2 rotation/shift scoring, unique-tile assignment.
+
+    Solid cells: Top-K distinct tiles with cooldown, hysteresis, and a maximum hold.
+    """
 
     def __init__(
         self,
         index: FeatureIndex,
-        solid_top_k: int = 40,
+        solid_top_k: int = 90,
         edge_top_k: int = 1,
         edge_std_threshold: float = 0.1,
         edge_cooldown_scale: float = 0.0,
@@ -188,6 +208,8 @@ class TemporalMatcher:
         edge_candidates: int = EDGE_CANDIDATES,
         target_range: tuple[float, float] = (LUMINANCE_LOW, LUMINANCE_HIGH),
         hybrid_binary_weight: float = HYBRID_BINARY_WEIGHT,
+        stage2_tiles: int = STAGE2_TILES,
+        unique_edge_tiles: bool = True,
     ):
         if solid_top_k < 1 or edge_top_k < 1:
             raise ValueError("solid_top_k and edge_top_k must be at least 1")
@@ -203,6 +225,8 @@ class TemporalMatcher:
         self.edge_candidates = edge_candidates
         self.target_range = target_range
         self.hybrid_binary_weight = hybrid_binary_weight
+        self.stage2_tiles = stage2_tiles
+        self.unique_edge_tiles = unique_edge_tiles
         self.edge_std_threshold = edge_std_threshold
         self.edge_cooldown_scale = edge_cooldown_scale
         self.cooldown_frames = cooldown_frames
@@ -231,88 +255,176 @@ class TemporalMatcher:
             edge[:] = False
         return edge
 
-    def _rerank_edge(self, query: np.ndarray, candidates: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
-        """Order approximate Top-N candidates by exact float L2 (removes SQ error)."""
+    # -- edge candidates ------------------------------------------------------------
+
+    def _l2_ranked(self, query: np.ndarray, candidates: np.ndarray) -> "EdgeRanking":
+        """Distinct tiles ordered by exact float L2 (fallback when no stage-2 patches exist)."""
         valid = candidates[candidates >= 0]
         exact = self.index.features_of(valid)
-        l2 = np.mean((exact - query[None, :]) ** 2, axis=1)
-        order = np.argsort(l2, kind="stable")
-        return valid[order], l2[order]
+        loss = np.mean((exact - query[None, :]) ** 2, axis=1)
+        order = np.argsort(loss, kind="stable")
+        valid, loss = valid[order], loss[order]
+        physical = self.index.physical_indices[valid]
+        _, first = np.unique(physical, return_index=True)
+        keep = np.sort(first)
+        count = len(keep)
+        return EdgeRanking(
+            descriptors=valid[keep],
+            physical=physical[keep],
+            loss=loss[keep],
+            angles=np.zeros(count, dtype=np.float32),
+            shifts=np.zeros((count, 2), dtype=np.int8),
+            patches=None,
+            matched=exact[order][keep],
+        )
 
-    def _stage2(self, target32: np.ndarray, candidates: np.ndarray) -> tuple[int, float, np.ndarray]:
-        """Best (candidate, fine rotation) by MSE + weighted binary mismatch at 32x32.
+    def _loss(self, patches: np.ndarray, target: np.ndarray, target_bin: np.ndarray) -> np.ndarray:
+        """MSE(raw/255, target) + lambda * binary mismatch rate over the trailing 32x32 axes."""
+        mse = np.mean((patches.astype(np.float32) * (1.0 / 255.0) - target) ** 2, axis=(-2, -1))
+        mismatch = np.mean((patches >= BINARY_THRESHOLD) != target_bin, axis=(-2, -1))
+        return mse + self.hybrid_binary_weight * mismatch
 
-        ``target32`` is the cell target in [0, 1]. Returns the descriptor id, the rotation
-        in degrees, and the winning raw patch (32x32 uint8 after the D4 transform).
-        """
-        valid = candidates[candidates >= 0]
-        rows = self.index.fine_row_of_base[self.index.base_of[valid]]
-        patches = self.index.fine_patches[rows]  # (n, angles, 32, 32)
-        slots = self.index.fine_valid[rows]
-        transforms = self.index.transforms[valid]
+    @staticmethod
+    def _d4_groups(patches: np.ndarray, transforms: np.ndarray) -> np.ndarray:
+        out = patches.copy()
         for transform in range(1, 8):
             chosen = transforms == transform
             if chosen.any():
-                patches[chosen] = apply_d4(patches[chosen], transform)
+                out[chosen] = apply_d4(patches[chosen], transform)
+        return out
+
+    def _stage2_ranked(self, target32: np.ndarray, candidates: np.ndarray) -> "EdgeRanking":
+        """Score each shortlisted tile over every fine rotation and shift; rank distinct tiles.
+
+        Phase A scores all candidates at every rotation with the window unshifted. Phase B
+        slides the window by the shifts at the best rotation (and its neighbours) for the
+        best ``STAGE2_TILES`` distinct tiles. Shifts are applied to the untransformed
+        window and the descriptor's D4 transform afterwards, exactly as the renderer does.
+        """
+        index = self.index
+        valid = candidates[candidates >= 0]
+        rows = index.fine_row_of_base[index.base_of[valid]]
+        raw = index.fine_patches[rows]  # (n, angles, 36, 36), untransformed
+        slots = index.fine_valid[rows]
+        transforms = index.transforms[valid]
         target = target32.reshape(FINE_PATCH, FINE_PATCH)
-        mse = np.mean((patches.astype(np.float32) / 255.0 - target) ** 2, axis=(2, 3))
-        threshold = BINARY_THRESHOLD
-        mismatch = np.mean((patches >= threshold) != (target * 255.0 >= threshold), axis=(2, 3))
-        loss = np.where(slots, mse + self.hybrid_binary_weight * mismatch, np.inf)
-        candidate, slot = np.unravel_index(int(np.argmin(loss)), loss.shape)
-        return int(valid[candidate]), float(FINE_ANGLES[slot]), patches[candidate, slot]
+        target_bin = target * 255.0 >= BINARY_THRESHOLD
+        pad = FINE_PAD
+        centre = self._d4_groups(raw[:, :, pad : pad + FINE_PATCH, pad : pad + FINE_PATCH], transforms)
+        loss_a = np.where(slots, self._loss(centre, target, target_bin), np.inf)
+        best_slot = np.argmin(loss_a, axis=1)
+        best_loss = loss_a[np.arange(len(valid)), best_slot]
+        physical = index.physical_indices[valid]
+        order = np.argsort(best_loss, kind="stable")
+        _, first = np.unique(physical[order], return_index=True)
+        chosen = order[np.sort(first)][: self.stage2_tiles]
+        count = len(chosen)
+        angle_count = len(FINE_ANGLES)
+        neighbours = np.clip(best_slot[chosen, None] + np.asarray([-1, 0, 1]), 0, angle_count - 1)
+        neighbour_valid = slots[chosen[:, None], neighbours]
+        window = raw[chosen[:, None], neighbours]  # (m, 3, 36, 36)
+        best = np.full(count, np.inf)
+        best_choice = np.zeros((count, 3), dtype=np.int64)  # neighbour, shift y, shift x
+        best_patch = np.zeros((count, FINE_PATCH, FINE_PATCH), dtype=np.uint8)
+        chosen_transforms = transforms[chosen]
+        for yi, dy in enumerate(FINE_SHIFTS):
+            for xi, dx in enumerate(FINE_SHIFTS):
+                shifted = window[:, :, pad + dy : pad + dy + FINE_PATCH, pad + dx : pad + dx + FINE_PATCH]
+                shifted = self._d4_groups(shifted, chosen_transforms)
+                loss = np.where(neighbour_valid, self._loss(shifted, target, target_bin), np.inf)
+                pick = np.argmin(loss, axis=1)
+                value = loss[np.arange(count), pick]
+                better = value < best
+                best[better] = value[better]
+                best_choice[better] = np.stack([pick, np.full(count, dy), np.full(count, dx)], axis=1)[better]
+                best_patch[better] = shifted[np.arange(count), pick][better]
+        ranking = np.argsort(best, kind="stable")
+        slot_of = neighbours[np.arange(count), best_choice[:, 0]]
+        patches = best_patch[ranking]
+        return EdgeRanking(
+            descriptors=valid[chosen][ranking],
+            physical=physical[chosen][ranking],
+            loss=best[ranking],
+            angles=np.asarray(FINE_ANGLES, dtype=np.float32)[slot_of][ranking],
+            shifts=np.stack([best_choice[:, 2], best_choice[:, 1]], axis=1).astype(np.int8)[ranking],  # (x, y)
+            patches=patches,
+            matched=patches.reshape(count, FINE_PATCH // 2, 2, FINE_PATCH // 2, 2).mean(axis=(2, 4)).reshape(count, 256) / 255.0,
+        )
+
+    # -- matching -------------------------------------------------------------------
 
     def match(self, queries: np.ndarray, frame_number: int, fine_targets: np.ndarray | None = None) -> MatchResult:
         if queries.shape != (16, 256):
             raise ValueError(f"expected (16, 256) queries, got {queries.shape}")
+        index = self.index
         edge_cells = self._is_edge_cell(queries)
-        found: dict[int, tuple[np.ndarray, np.ndarray]] = {}
+        selected = np.empty(16, dtype=np.int64)
+        angles = np.zeros(16, dtype=np.float32)
+        shifts = np.zeros((16, 2), dtype=np.int8)
+        fine = np.zeros(16, dtype=np.bool_)
+        matched_cells = np.zeros((16, 256), dtype=np.float32)
+        used_this_frame: set[int] = set()
+
+        # Edge cells first: rank each cell's distinct tiles, then give the hardest cells
+        # (highest best loss) first pick, so no physical tile repeats within the frame.
+        use_fine = fine_targets is not None and index.fine_patches is not None
+        edge_list = np.flatnonzero(edge_cells)
+        rankings: dict[int, EdgeRanking] = {}
+        if len(edge_list):
+            _, shortlist = index.search_edge(queries[edge_list], self.edge_candidates)
+            for offset, cell in enumerate(edge_list):
+                rankings[int(cell)] = (
+                    self._stage2_ranked(fine_targets[cell], shortlist[offset])
+                    if use_fine
+                    else self._l2_ranked(queries[cell], shortlist[offset])
+                )
+        for cell in sorted(rankings, key=lambda c: -rankings[c].loss[0]):
+            ranking = rankings[cell]
+            taken = used_this_frame if self.unique_edge_tiles else ()
+            free = [k for k, tile in enumerate(ranking.physical.tolist()) if tile not in taken]
+            pick = free[0] if free else 0  # every shortlisted tile is taken: reuse the best one
+            picked = int(ranking.descriptors[pick])
+            selected[cell] = picked
+            matched_cells[cell] = ranking.matched[pick]
+            angles[cell] = ranking.angles[pick]
+            shifts[cell] = ranking.shifts[pick]
+            fine[cell] = ranking.patches is not None
+            self._record(cell, picked, True, frame_number)
+            used_this_frame.add(int(ranking.physical[pick]))
+
+        # Solid cells: Top-K distinct tiles with cooldown, hysteresis, and a maximum hold.
+        # Tiles already taken this frame (by any cell) are penalised out of contention.
         solid_cells = np.flatnonzero(~edge_cells)
+        found: dict[int, tuple[np.ndarray, np.ndarray]] = {}
         if len(solid_cells):
-            search_k = min(self.solid_top_k * self.index.solid_max_variants, MAX_SOLID_SEARCH_K)
-            distances, candidates = self.index.search_solid(queries[solid_cells], search_k)
+            search_k = min(self.solid_top_k * index.solid_max_variants, MAX_SOLID_SEARCH_K)
+            distances, candidates = index.search_solid(queries[solid_cells], search_k)
             for offset, cell in enumerate(solid_cells):
                 found[int(cell)] = (distances[offset], candidates[offset])
-        use_fine = fine_targets is not None and self.index.fine_patches is not None
-        fine_choice: dict[int, tuple[float, np.ndarray]] = {}
-        for cell in np.flatnonzero(edge_cells):
-            _, candidates = self.index.search_edge(queries[cell : cell + 1], self.edge_candidates)
-            if use_fine:
-                best, angle, patch = self._stage2(fine_targets[cell], candidates[0])
-                found[int(cell)] = (np.asarray([best]), np.zeros(1, dtype=np.float32))
-                fine_choice[int(cell)] = (angle, patch)
-            else:
-                found[int(cell)] = self._rerank_edge(queries[cell], candidates[0])
-        selected = np.empty(16, dtype=np.int64)
-        used_this_frame: set[int] = set()
-        for cell in range(16):
-            is_edge = bool(edge_cells[cell])
-            candidate_count = self.edge_top_k if is_edge else self.solid_top_k
-            cell_candidates, cell_distances = found[cell] if is_edge else (found[cell][1], found[cell][0])
+        for cell in solid_cells.tolist():
+            cell_distances, cell_candidates = found[cell]
             unique_positions: list[int] = []
             seen_physical: set[int] = set()
             for position, candidate in enumerate(cell_candidates):
                 if candidate < 0:
                     continue
-                physical_candidate = int(self.index.physical_indices[candidate])
-                if not is_edge:
-                    if physical_candidate in seen_physical:
-                        continue
-                    seen_physical.add(physical_candidate)
+                physical_candidate = int(index.physical_indices[candidate])
+                if physical_candidate in seen_physical:
+                    continue
+                seen_physical.add(physical_candidate)
                 unique_positions.append(position)
-                if len(unique_positions) == candidate_count:
+                if len(unique_positions) == self.solid_top_k:
                     break
             ids = cell_candidates[unique_positions]
             base = cell_distances[unique_positions]
             previous = self.previous[cell]
-            if previous >= 0 and bool(self.previous_edge[cell]) != is_edge:
+            if previous >= 0 and bool(self.previous_edge[cell]):
                 self.hold[cell] = 0
-            # Solid fields retain their current tile until max-hold rotation. On an
-            # edge, a tile that fell outside the accuracy-first candidates is discarded.
-            if not is_edge and previous >= 0 and previous not in ids:
-                exact = float(np.mean((queries[cell] - self.index.features_of(previous)[0]) ** 2))
-                previous_physical = self.index.physical_indices[previous]
-                same_tile = np.flatnonzero(self.index.physical_indices[ids] == previous_physical)
+            # Solid fields retain their current tile until max-hold rotation.
+            if previous >= 0 and previous not in ids:
+                exact = float(np.mean((queries[cell] - index.features_of(previous)[0]) ** 2))
+                previous_physical = index.physical_indices[previous]
+                same_tile = np.flatnonzero(index.physical_indices[ids] == previous_physical)
                 if len(same_tile):
                     ids = ids.copy()
                     base = base.copy()
@@ -321,58 +433,41 @@ class TemporalMatcher:
                 else:
                     ids = np.append(ids, previous)
                     base = np.append(base, exact)
-            physical = self.index.physical_indices[ids]
+            physical = index.physical_indices[ids]
             age = frame_number - self.last_used[physical]
-            penalty = self.cooldown_penalty * (self.edge_cooldown_scale if is_edge else 1.0)
-            cooldown = penalty * np.exp(-age / self.cooldown_frames)
+            cooldown = self.cooldown_penalty * np.exp(-age / self.cooldown_frames)
             if previous >= 0:
                 # Recent-use cooldown prevents global repetition, but must not fight the
                 # same cell's hysteresis on every consecutive frame.
                 cooldown = np.where(ids == previous, 0.0, cooldown)
-            if not is_edge and used_this_frame:
-                # A strong same-frame cooldown prevents one exceptional snow/water
-                # tile from filling every solid cell.
+            if used_this_frame:
                 cooldown = cooldown + np.isin(physical, list(used_this_frame)).astype(np.float32)
             cost = base + cooldown
             if previous >= 0:
-                hysteresis = self.hysteresis_penalty * (0.25 if is_edge else 1.0)
-                cost = cost + (ids != previous) * hysteresis
-                # Rotate only solid fields. Edge cells never sacrifice shape accuracy
-                # merely because a hold timer elapsed.
-                if not is_edge and self.hold[cell] >= self.max_hold:
+                cost = cost + (ids != previous) * self.hysteresis_penalty
+                if self.hold[cell] >= self.max_hold:
                     cost = cost + (ids == previous) * (0.25 + 0.02 * (self.hold[cell] - self.max_hold))
-            if is_edge:
-                # Candidates are already ordered by exact L2; never reshuffle edges stochastically.
-                choice = 0
-            else:
-                shortlist = np.argsort(cost)[: min(6, len(cost))]
-                local_cost = cost[shortlist]
-                probabilities = np.exp(-(local_cost - local_cost.min()) / max(self.temperature, 1e-6))
-                probabilities /= probabilities.sum()
-                choice = int(self.rng.choice(shortlist, p=probabilities))
+            shortlist_cells = np.argsort(cost)[: min(6, len(cost))]
+            local_cost = cost[shortlist_cells]
+            probabilities = np.exp(-(local_cost - local_cost.min()) / max(self.temperature, 1e-6))
+            probabilities /= probabilities.sum()
+            choice = int(self.rng.choice(shortlist_cells, p=probabilities))
             picked = int(ids[choice])
             selected[cell] = picked
-            if picked == previous:
-                self.hold[cell] += 1
-            else:
-                self.hold[cell] = 1
-            self.previous[cell] = picked
-            self.previous_edge[cell] = is_edge
-            picked_physical = int(self.index.physical_indices[picked])
-            self.last_used[picked_physical] = frame_number
-            used_this_frame.add(picked_physical)
-        matched_cells = self.index.features_of(selected)
-        angles = np.zeros(16, dtype=np.float32)
-        fine = np.zeros(16, dtype=np.bool_)
-        for cell, (angle, patch) in fine_choice.items():
-            # The displayed tile is the stage-2 window, so score its own 16x16 luminance.
-            matched_cells[cell] = (
-                patch.astype(np.float32).reshape(16, 2, 16, 2).mean(axis=(1, 3)).reshape(256) / 255.0
-            )
-            angles[cell] = angle
-            fine[cell] = True
+            self._record(cell, picked, False, frame_number)
+            used_this_frame.add(int(index.physical_indices[picked]))
+            matched_cells[cell] = index.features_of(picked)[0]
         matched = matched_cells.reshape(4, 4, 16, 16)
         target = queries.reshape(4, 4, 16, 16)
         return MatchResult(
-            selected, float(np.mean(np.abs(target - matched))), target, matched, edge_cells, angles, fine
+            selected, float(np.mean(np.abs(target - matched))), target, matched, edge_cells, angles, fine, shifts
         )
+
+    def _record(self, cell: int, picked: int, is_edge: bool, frame_number: int) -> None:
+        if picked == self.previous[cell]:
+            self.hold[cell] += 1
+        else:
+            self.hold[cell] = 1
+        self.previous[cell] = picked
+        self.previous_edge[cell] = is_edge
+        self.last_used[int(self.index.physical_indices[picked])] = frame_number

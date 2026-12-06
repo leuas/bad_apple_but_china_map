@@ -28,3 +28,4 @@ output/*
 !output/prototype_authentic_900_1050.mp4
 !output/samples_authentic/
 !output/samples_authentic/*.png
+.DS_Store

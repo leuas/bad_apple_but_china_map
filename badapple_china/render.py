@@ -2,7 +2,6 @@ from __future__ import annotations
 
 import io
 import json
-import math
 import sqlite3
 import subprocess
 import time
@@ -15,7 +14,7 @@ from pyproj import Transformer
 
 from .features import TARGET_HIGH, TARGET_LOW, crop_box, fine_image
 from .geo import haversine_km
-from .matcher import FeatureIndex, TemporalMatcher
+from .matcher import HYBRID_BINARY_WEIGHT, FeatureIndex, TemporalMatcher
 
 WIDTH, HEIGHT, FPS = 1920, 1080, 30
 CELL_TYPES = ("solid_dark", "solid_bright", "edge")
@@ -54,13 +53,14 @@ class TileCache:
         tile_id: int | None = None,
         crop: int = 0,
         angle: float | None = None,
+        shift: tuple[int, int] = (0, 0),
     ) -> Image.Image:
         """Raw tile pixels: crop (or rotated inscribed window) -> resize -> D4 transpose only.
 
         ``angle`` selects the stage-2 geometry (rotation about the view centre, inscribed
         window); ``None`` is the plain crop. No brightness, contrast, or colour math is applied.
         """
-        key = (relative, transform, crop, angle)
+        key = (relative, transform, crop, angle, shift)
         if key in self.cache:
             image = self.cache.pop(key)
             self.cache[key] = image
@@ -77,8 +77,9 @@ class TileCache:
             raise FileNotFoundError(path)
         with source_context as source:
             rgb = source.convert("RGB")
-            window = fine_image(rgb, crop, angle) if angle is not None else None
-            if window is None:
+            if angle is not None:
+                window = fine_image(rgb, crop, angle, shift)
+            else:
                 window = rgb.crop(crop_box(crop, rgb.width)) if crop else rgb
             image = window.resize((256, 256), Image.Resampling.LANCZOS)
         if transform >= 4:
@@ -143,17 +144,9 @@ class RadarMap:
         sy = (self.height - used_h) / 2 + (self.max_y - y) * scale
         return int(sx), int(sy)
 
-    def render(self, lons: np.ndarray, lats: np.ndarray, frame_number: int) -> Image.Image:
+    def render(self, lons: np.ndarray, lats: np.ndarray) -> Image.Image:
         image = self.base.copy()
         draw = ImageDraw.Draw(image)
-        center = (self.width // 2, self.height // 2)
-        angle = frame_number / FPS * 1.7
-        length = max(self.width, self.height)
-        draw.line(
-            (center[0], center[1], center[0] + math.cos(angle) * length, center[1] + math.sin(angle) * length),
-            fill=(113, 62, 24),
-            width=2,
-        )
         xs, ys = self.transformer.transform(lons.tolist(), lats.tolist())
         for x, y in zip(xs, ys):
             sx, sy = self._screen(x, y)
@@ -220,15 +213,16 @@ def render_clip(
     samples_dir: Path,
     start_frame: int = 900,
     end_frame: int = 1050,
-    solid_top_k: int = 40,
+    solid_top_k: int = 90,
     edge_top_k: int = 1,
-    edge_candidates: int = 64,
+    edge_candidates: int = 128,
     edge_std_threshold: float = 0.1,
     edge_cooldown_scale: float = 0.0,
     cooldown_frames: float = 45.0,
     cooldown_penalty: float = 0.045,
     hysteresis_penalty: float = 0.012,
     max_hold: int = 18,
+    hybrid_binary_weight: float = HYBRID_BINARY_WEIGHT,
 ) -> Path:
     if end_frame <= start_frame:
         raise ValueError("end_frame must be greater than start_frame")
@@ -249,6 +243,7 @@ def render_clip(
         cooldown_penalty=cooldown_penalty,
         hysteresis_penalty=hysteresis_penalty,
         max_hold=max_hold,
+        hybrid_binary_weight=hybrid_binary_weight,
     )
     cache = TileCache(data_dir)
     radar = RadarMap(geojson_path)
@@ -317,6 +312,7 @@ def render_clip(
                         int(index.tile_ids[tile_index]),
                         int(index.crops[tile_index]),
                         float(result.angles[cell]) if result.fine[cell] else None,
+                        (int(result.shifts[cell][0]), int(result.shifts[cell][1])),
                     ),
                     (28 + col * 256, 28 + row * 256),
                 )
@@ -348,7 +344,7 @@ def render_clip(
 
             draw = ImageDraw.Draw(canvas)
             draw.text((1100, 373), "CHINA ALBERS // ACTIVE TILE RADAR", font=label_font, fill=MUTED)
-            canvas.paste(radar.render(index.lons[selected], index.lats[selected], absolute_frame), (1100, 405))
+            canvas.paste(radar.render(index.lons[selected], index.lats[selected]), (1100, 405))
 
             stat_x = 1520
             stats = [
@@ -365,7 +361,7 @@ def render_clip(
                 draw.text((stat_x, y + 23), value, font=value_font, fill=WHITE if stat_number else ORANGE)
             draw.text((1100, 731), "LIVE MATCH PARAMETERS", font=label_font, fill=MUTED)
             parameter_lines = (
-                f"SOLID TOP-{solid_top_k} • EDGE TOP-{edge_candidates} + ROTATE ±30°",
+                f"SOLID TOP-{solid_top_k} • EDGE TOP-{edge_candidates} + ROTATE ±37.5°",
                 f"RAW TILES • TARGET {TARGET_LOW:.0f}–{TARGET_HIGH:.0f} • T={threshold:.0f}",
                 "ESRI IMAGERY • AWS TERRARIUM",
                 f"COOLDOWN {cooldown_frames:.0f}f • HOLD {max_hold}f • IVF-SQ8 • D4",

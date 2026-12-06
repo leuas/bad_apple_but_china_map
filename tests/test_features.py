@@ -10,7 +10,8 @@ from badapple_china.features import (
     DARK,
     EDGE,
     FINE_ANGLES,
-    FINE_PATCH,
+    FINE_EXT,
+    FINE_SHIFTS,
     LUMINANCE_HIGH,
     LUMINANCE_LOW,
     TARGET_HIGH,
@@ -24,9 +25,11 @@ from badapple_china.features import (
     d4_variants,
     diagnose_catalog,
     extract_tile_views,
+    fine_center,
     fine_image,
     fine_window,
     has_mosaic_seam,
+    seam_span,
     has_void_strip,
     laplacian_variance,
     select_neutral_bright,
@@ -114,8 +117,8 @@ def test_artifact_views_are_filtered_and_pool_is_authentic(tmp_path):
     assert np.array_equal(index.transforms[solids : solids + 8], np.arange(8))
     assert index.tile_classes[solids + 3] == "edge"
     # Stage-2 patches exist for every edge base view, and the centre window always allows 0 degrees.
-    assert index.fine_patches.shape == (edges // 8, len(FINE_ANGLES), FINE_PATCH, FINE_PATCH)
-    assert index.fine_valid[:, FINE_ANGLES.index(0.0)].all()
+    assert index.fine_patches.shape == (edges // 8, len(FINE_ANGLES), FINE_EXT, FINE_EXT)
+    assert index.fine_valid.all()  # windows come from the full parent tile, so no slot is skipped
 
 
 def test_solid_caps_rank_by_target_closeness(tmp_path):
@@ -220,22 +223,22 @@ def test_strict_filter_boundaries():
     assert classify_tile(corner) == "edge"
 
 
-def test_fine_window_geometry_has_no_black_corners():
-    assert fine_window(0, 0.0) == 256
-    assert fine_window(5, 0.0) == 180
-    assert fine_window(5, 30.0) == 180
-    assert fine_window(1, 0.0) == 160
-    assert fine_window(1, 15.0) == 130
-    assert fine_window(1, 30.0) is None  # too small to keep sharp
+def test_fine_windows_come_from_the_full_tile_without_black_corners():
+    assert fine_window(0, 0.0) == fine_window(5, 0.0) == 202  # 180 px scored window + 2 px pad each side
+    assert fine_window(0, 37.5) == 178  # shrinks only as far as the rotated square must fit the tile
     white = Image.new("L", (256, 256), 255)
     for crop in range(10):
         for angle in FINE_ANGLES:
-            window = fine_image(white, crop, angle)
-            if window is None:
-                assert fine_window(crop, angle) is None
-            else:
-                assert window.size == (fine_window(crop, angle),) * 2
-                assert np.asarray(window).min() == 255, (crop, angle)  # rotation never samples the black fill
+            side = fine_window(crop, angle)
+            cx, cy = fine_center(crop, angle)
+            half = side / 2.0 * (abs(np.cos(np.radians(angle))) + abs(np.sin(np.radians(angle))))
+            assert half <= min(cx, cy, 256 - cx, 256 - cy)  # the rotated window stays inside the tile
+            for shift_x in FINE_SHIFTS:
+                for shift_y in FINE_SHIFTS:
+                    window = fine_image(white, crop, angle, (shift_x, shift_y))
+                    assert window.size == (round(side * 32 / FINE_EXT),) * 2
+                    assert np.asarray(window).min() == 255, (crop, angle)  # never samples the black fill
+    assert fine_center(5, 0.0) == (128.0, 128.0)  # the middle crop is already centred and never nudged
 
 
 def test_apply_d4_matches_the_descriptor_variants():
@@ -263,6 +266,19 @@ def test_mosaic_seam_detector_flags_only_ruler_straight_steps():
     assert not has_mosaic_seam(noise + 90)
 
 
+def test_mosaic_seam_detector_catches_partial_seams():
+    rng = np.random.default_rng(3)
+    noise = rng.normal(0, 3, size=(160, 160))
+    ground = noise + 90.0
+    half = ground.copy()
+    half[:80, 70:] += 60.0  # an L-shaped patch border: a straight step over 50% of the rows
+    assert has_mosaic_seam(half)
+    assert seam_span(half) >= 0.45
+    short = ground.copy()
+    short[:56, 70:110] += 60.0  # a 35%-by-25% block corner: short edges, not a stitch line
+    assert not has_mosaic_seam(short)
+
+
 def test_void_strip_and_laplacian_floor():
     rng = np.random.default_rng(2)
     terrain = np.clip(rng.normal(100, 30, size=(256, 256)), 0, 255)
@@ -284,6 +300,7 @@ def test_clipped_fraction_thresholds():
         laplacian=np.full(4, 100.0, np.float32),
         clip_high=np.asarray([0.14, 0.16, 0.0, 0.0], np.float32),
         clip_low=np.asarray([0.0, 0.0, 0.14, 0.16], np.float32),
-        seam=np.zeros(4, np.bool_), void=np.zeros(4, np.bool_),
+        seam_span=np.asarray([0.0, 0.46, 0.44, 0.9], np.float32), void=np.zeros(4, np.bool_),
     )
     assert artifact_flags(table)["clipped"].tolist() == [False, True, False, True]
+    assert artifact_flags(table)["seam"].tolist() == [False, True, False, True]

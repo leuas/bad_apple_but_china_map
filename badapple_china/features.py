@@ -16,7 +16,7 @@ LUMINANCE_LOW = 0.0
 LUMINANCE_HIGH = 255.0
 CROP_SIZE = 160
 CROP_OFFSETS = (0, 48, 96)
-SCHEMA_VERSION = 7
+SCHEMA_VERSION = 8
 CLASS_NAMES = ("rejected", "solid_dark", "solid_bright", "edge")
 DARK, BRIGHT, EDGE = 1, 2, 3
 
@@ -35,14 +35,18 @@ CLIP_HIGH, CLIP_LOW = 248, 6
 CLIP_FRACTION = 0.15
 LAPLACIAN_MIN = 12.0
 SEAM_JUMP = 10.0
-SEAM_SPAN = 0.7
+SEAM_SPAN = 0.45  # a sharp straight step over this share of a row/column marks a seam
 VOID_LINE_FRACTION = 0.9  # a row/column this black or white marks a nodata strip
 
-# Stage-2 fine geometry: rotated inscribed windows scored at 32x32.
-FINE_ANGLES = (-30.0, -15.0, 0.0, 15.0, 30.0)
-FINE_CAP = 180
-FINE_MIN_SIDE = 128
+# Stage-2 fine geometry. Windows are cut from the full 256 px parent tile, rotated about the
+# view centre, and cached as 36x36 patches whose central 32x32 is the scored window; the
+# 2 px pad lets the matcher slide the window by -2/0/+2 patch pixels (about +/-10 px).
+FINE_ANGLES = tuple(float(a) for a in np.arange(-37.5, 37.6, 7.5))
 FINE_PATCH = 32
+FINE_PAD = 2
+FINE_EXT = FINE_PATCH + 2 * FINE_PAD
+FINE_SHIFTS = (-FINE_PAD, 0, FINE_PAD)
+FINE_CAP = 180  # nominal central window side in tile pixels
 
 
 def crop_box(crop: int, size: int = 256) -> tuple[int, int, int, int]:
@@ -57,33 +61,54 @@ def crop_box(crop: int, size: int = 256) -> tuple[int, int, int, int]:
     return left, top, left + side, top + side
 
 
-def fine_window(crop: int, angle: float, tile_size: int = 256) -> int | None:
-    """Side of the largest inscribed square for a view rotated by ``angle`` (None if too small).
+def fine_window(crop: int, angle: float, tile_size: int = 256) -> int:
+    """Side (tile px) of the extended window for a view rotated by ``angle``.
 
-    The square is centred on the view's crop centre, capped at 180 px (the full tile for
-    crop 0), and small enough that rotating it by ``angle`` never leaves the tile, so
-    there are no black corners.
+    Windows are cut from the full parent tile. The side is the largest square whose rotation
+    never leaves the tile (capped so its central part is about 180 px, with a 3 px safety
+    margin for interpolation), so there are no black corners at any angle; ``crop`` only
+    decides where the window is centred (``fine_center``). The scored central window is
+    ``side * 32 / 36``.
     """
-    left, top, right, bottom = crop_box(crop, tile_size)
-    cx, cy = (left + right) / 2.0, (top + bottom) / 2.0
-    room = 2.0 * min(cx, cy, tile_size - cx, tile_size - cy)
     theta = radians(abs(angle))
-    cap = tile_size if crop == 0 else FINE_CAP * tile_size / 256.0
-    side = int(min(room / (cos(theta) + sin(theta)), cap)) // 2 * 2
-    return side if side >= FINE_MIN_SIDE * tile_size / 256.0 else None
+    cap = FINE_CAP * FINE_EXT / FINE_PATCH * tile_size / 256.0
+    return int(min(tile_size / (cos(theta) + sin(theta)) - 3.0, cap)) // 2 * 2
 
 
-def fine_image(image: Image.Image, crop: int, angle: float) -> Image.Image | None:
-    """Rotate ``image`` about the view centre and cut the inscribed window (native pixels)."""
-    side = fine_window(crop, angle, image.width)
-    if side is None:
-        return None
-    left, top, right, bottom = crop_box(crop, image.width)
-    cx, cy = (left + right) / 2.0, (top + bottom) / 2.0
+def fine_center(crop: int, angle: float, tile_size: int = 256) -> tuple[float, float]:
+    """The crop centre, nudged inward just enough that the rotated window stays inside the tile."""
+    left, top, right, bottom = crop_box(crop, tile_size)
+    theta = radians(abs(angle))
+    half = fine_window(crop, angle, tile_size) / 2.0 * (cos(theta) + sin(theta)) + 1.5
+    centre_x, centre_y = (left + right) / 2.0, (top + bottom) / 2.0
+    return min(max(centre_x, half), tile_size - half), min(max(centre_y, half), tile_size - half)
+
+
+def _rotated_window(image: Image.Image, crop: int, angle: float, side: int, shift_px=(0.0, 0.0), out: int | None = None):
+    cx, cy = fine_center(crop, angle, image.width)
     if angle:
         image = image.rotate(angle, resample=Image.Resampling.BICUBIC, center=(cx, cy))
-    x0, y0 = round(cx - side / 2), round(cy - side / 2)
-    return image.crop((x0, y0, x0 + side, y0 + side))
+    x0, y0 = round(cx + shift_px[0] - side / 2), round(cy + shift_px[1] - side / 2)
+    window = image.crop((x0, y0, x0 + side, y0 + side))
+    return window if out is None else window.resize((out, out), Image.Resampling.LANCZOS)
+
+
+def fine_image(image: Image.Image, crop: int, angle: float, shift: tuple[int, int] = (0, 0)) -> Image.Image:
+    """The scored central window (native pixels), rotated about the view centre and slid.
+
+    ``shift`` is in patch pixels (``FINE_SHIFTS``); it is the same window the matcher scored.
+    """
+    side = fine_window(crop, angle, image.width)
+    scale = side / FINE_EXT
+    central = round(FINE_PATCH * scale)
+    return _rotated_window(image, crop, angle, central, (shift[0] * scale, shift[1] * scale))
+
+
+def fine_extended_patch(gray: Image.Image, crop: int, angle: float) -> np.ndarray:
+    """The 36x36 uint8 patch cached for stage 2."""
+    side = fine_window(crop, angle, gray.width)
+    window = _rotated_window(gray, crop, angle, side, out=FINE_EXT)
+    return np.asarray(window, dtype=np.uint8)
 
 
 def apply_d4(array: np.ndarray, transform: int) -> np.ndarray:
@@ -136,24 +161,27 @@ def laplacian_variance(gray: np.ndarray) -> float:
     return float(laplacian.var())
 
 
-def _seam_across_columns(gray: np.ndarray, jump: float, span: float) -> bool:
-    """True when a 1-2 px luminance step sits at one column for more than ``span`` of the rows."""
+def _seam_share_across_columns(gray: np.ndarray, jump: float) -> float:
+    """Largest share of rows with a sharp 1-2 px luminance step of one sign at a single column."""
     width = gray.shape[1]
     if width < 12:
-        return False
+        return 0.0
     step = gray[:, 4 : width - 2] - gray[:, 2 : width - 4]
     left = np.abs(gray[:, 2 : width - 4] - gray[:, 0 : width - 6])
     right = np.abs(gray[:, 6:width] - gray[:, 4 : width - 2])
-    median = np.median(step, axis=0)
-    magnitude = np.abs(median)
-    consistent = ((np.sign(step) == np.sign(median)) & (np.abs(step) >= 0.5 * magnitude)).mean(axis=0) > span
-    isolated = (np.median(left, axis=0) <= 0.4 * magnitude) & (np.median(right, axis=0) <= 0.4 * magnitude)
-    return bool(np.any((magnitude >= jump) & consistent & isolated))
+    magnitude = np.abs(step)
+    sharp = (magnitude >= jump) & (left <= 0.4 * magnitude) & (right <= 0.4 * magnitude)
+    return float(max((sharp & (step > 0)).mean(axis=0).max(), (sharp & (step < 0)).mean(axis=0).max()))
+
+
+def seam_span(gray: np.ndarray, jump: float = SEAM_JUMP) -> float:
+    """How much of a row/column the strongest straight seam covers (0..1), either direction."""
+    gray = np.asarray(gray, dtype=np.float32)
+    return max(_seam_share_across_columns(gray, jump), _seam_share_across_columns(gray.T, jump))
 
 
 def has_mosaic_seam(gray: np.ndarray, jump: float = SEAM_JUMP, span: float = SEAM_SPAN) -> bool:
-    gray = np.asarray(gray, dtype=np.float32)
-    return _seam_across_columns(gray, jump, span) or _seam_across_columns(gray.T, jump, span)
+    return seam_span(gray, jump) >= span
 
 
 def has_void_strip(gray: np.ndarray) -> bool:
@@ -178,7 +206,7 @@ class ViewTable:
     laplacian: np.ndarray
     clip_high: np.ndarray
     clip_low: np.ndarray
-    seam: np.ndarray
+    seam_span: np.ndarray
     void: np.ndarray
 
 
@@ -204,7 +232,7 @@ def extract_tile_views(data: bytes) -> dict[str, np.ndarray] | None:
     p05, p95 = np.percentile(first, [5.0, 95.0])
     if p05 < 70.0 or p95 > 165.0:
         boxes += [crop_box(crop, rgb.width) for crop in range(1, 10)]
-    out: dict[str, list] = {key: [] for key in ("views", "crops", "chroma", "texture", "laplacian", "clip_high", "clip_low", "seam")}
+    out: dict[str, list] = {key: [] for key in ("views", "crops", "chroma", "texture", "laplacian", "clip_high", "clip_low", "seam_span")}
     # A nodata strip anywhere in the tile taints every view of it: stage-2 windows and
     # rotations read pixels beyond the 160 px crop.
     tile_void = has_void_strip(np.asarray(gray))
@@ -216,7 +244,7 @@ def extract_tile_views(data: bytes) -> dict[str, np.ndarray] | None:
             # A view that no class would index needs no quality measurements.
             for key in ("chroma", "texture", "laplacian", "clip_high", "clip_low"):
                 out[key].append(0.0)
-            out["seam"].append(False)
+            out["seam_span"].append(0.0)
             continue
         native = np.asarray(gray.crop(box), dtype=np.float32)
         small = np.asarray(rgb.crop(box).resize((16, 16), Image.Resampling.BOX), dtype=np.float32)
@@ -226,8 +254,8 @@ def extract_tile_views(data: bytes) -> dict[str, np.ndarray] | None:
         out["laplacian"].append(laplacian_variance(native))
         out["clip_high"].append(float((native >= CLIP_HIGH).mean()))
         out["clip_low"].append(float((native <= CLIP_LOW).mean()))
-        out["seam"].append(has_mosaic_seam(native))
-    dtypes = {"views": np.uint8, "crops": np.uint8, "seam": np.bool_}
+        out["seam_span"].append(seam_span(native))
+    dtypes = {"views": np.uint8, "crops": np.uint8}
     result = {key: np.asarray(value, dtype=dtypes.get(key, np.float32)) for key, value in out.items()}
     result["void"] = np.full(len(boxes), tile_void, dtype=np.bool_)
     return result
@@ -254,7 +282,7 @@ def _select_rows(db: sqlite3.Connection) -> list[sqlite3.Row]:
 
 
 VIEW_CACHE = "views_cache.npz"
-VIEW_FIELDS = ("views", "crops", "chroma", "texture", "laplacian", "clip_high", "clip_low", "seam", "void")
+VIEW_FIELDS = ("views", "crops", "chroma", "texture", "laplacian", "clip_high", "clip_low", "seam_span", "void")
 
 
 def _load_view_cache(data_dir: Path, rows: list[sqlite3.Row]) -> ViewTable | None:
@@ -328,7 +356,7 @@ def collect_views(data_dir: Path, workers: int | None = None, use_cache: bool = 
         laplacian=merged["laplacian"],
         clip_high=merged["clip_high"],
         clip_low=merged["clip_low"],
-        seam=merged["seam"],
+        seam_span=merged["seam_span"],
         void=merged["void"],
     )
     if use_cache and len(valid_rows) == len(rows):
@@ -340,7 +368,7 @@ def artifact_flags(table: ViewTable, laplacian_min: float = LAPLACIAN_MIN) -> di
     return {
         "clipped": (table.clip_high > CLIP_FRACTION) | (table.clip_low > CLIP_FRACTION) | table.void,
         "blurry": table.laplacian < laplacian_min,
-        "seam": table.seam,
+        "seam": table.seam_span >= SEAM_SPAN,
     }
 
 
@@ -404,29 +432,25 @@ def select_views(
 
 def _fine_patches_for_tile(args: tuple[bytes, tuple[int, ...]]) -> tuple[np.ndarray, np.ndarray]:
     data, crops = args
-    patches = np.zeros((len(crops), len(FINE_ANGLES), FINE_PATCH, FINE_PATCH), dtype=np.uint8)
+    patches = np.zeros((len(crops), len(FINE_ANGLES), FINE_EXT, FINE_EXT), dtype=np.uint8)
     valid = np.zeros((len(crops), len(FINE_ANGLES)), dtype=np.bool_)
     with Image.open(io.BytesIO(data)) as image:
         gray = image.convert("L")
     for row, crop in enumerate(crops):
         for slot, angle in enumerate(FINE_ANGLES):
-            window = fine_image(gray, crop, angle)
-            if window is not None:
-                patches[row, slot] = np.asarray(
-                    window.resize((FINE_PATCH, FINE_PATCH), Image.Resampling.LANCZOS), dtype=np.uint8
-                )
-                valid[row, slot] = True
+            patches[row, slot] = fine_extended_patch(gray, crop, angle)
+            valid[row, slot] = True
     return patches, valid
 
 
 def build_fine_patches(
     data_dir: Path, rows: list[sqlite3.Row], view_rows: np.ndarray, crops: np.ndarray, workers: int | None = None
 ) -> tuple[np.ndarray, np.ndarray]:
-    """32x32 raw luminance patches for each given (tile row, crop) at every fine angle."""
+    """36x36 raw luminance patches for each given (tile row, crop) at every fine angle."""
     db = sqlite3.connect(data_dir / "catalog.sqlite3")
     db.row_factory = sqlite3.Row
     workers = workers or max(1, (os.cpu_count() or 2) - 1)
-    patches = np.zeros((len(view_rows), len(FINE_ANGLES), FINE_PATCH, FINE_PATCH), dtype=np.uint8)
+    patches = np.zeros((len(view_rows), len(FINE_ANGLES), FINE_EXT, FINE_EXT), dtype=np.uint8)
     valid = np.zeros((len(view_rows), len(FINE_ANGLES)), dtype=np.bool_)
     by_row: dict[int, list[int]] = {}
     for position, row in enumerate(view_rows.tolist()):

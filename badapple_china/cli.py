@@ -9,6 +9,7 @@ from pathlib import Path
 from .catalog import build_catalog
 from .features import build_features, diagnose_catalog
 from .geo import CHINA_GEOJSON_URL, download_geojson
+from .matcher import HYBRID_BINARY_WEIGHT
 from .render import render_clip
 
 DEFAULT_VIDEO_URL = "https://www.youtube.com/watch?v=FtutLA63Cp8"
@@ -91,9 +92,12 @@ def make_parser() -> argparse.ArgumentParser:
     render.add_argument("--samples-dir", type=Path, default=Path("output/samples_sharp"))
     render.add_argument("--start-frame", type=int, default=900)
     render.add_argument("--end-frame", type=int, default=1050, help="exclusive end frame")
-    render.add_argument("--solid-top-k", type=int, default=40)
+    render.add_argument("--solid-top-k", type=int, default=90)
     render.add_argument("--edge-top-k", type=int, default=1)
-    render.add_argument("--edge-candidates", type=int, default=64, help="FAISS Top-N scored by stage 2")
+    render.add_argument("--edge-candidates", type=int, default=128, help="FAISS Top-N scored by stage 2")
+    render.add_argument(
+        "--hybrid-binary-weight", type=float, default=HYBRID_BINARY_WEIGHT, help="stage-2 loss: MSE + w * binary mismatch"
+    )
     render.add_argument("--edge-std-threshold", type=float, default=0.1)
     render.add_argument("--edge-cooldown-scale", type=float, default=0.0)
     render.add_argument("--cooldown-frames", type=float, default=45.0)
@@ -119,9 +123,9 @@ def make_parser() -> argparse.ArgumentParser:
     )
     prototype.add_argument("--dark-views", type=int, default=1500)
     prototype.add_argument("--bright-views", type=int, default=2500)
-    prototype.add_argument("--solid-top-k", type=int, default=40)
+    prototype.add_argument("--solid-top-k", type=int, default=90)
     prototype.add_argument("--edge-top-k", type=int, default=1)
-    prototype.add_argument("--edge-candidates", type=int, default=64)
+    prototype.add_argument("--edge-candidates", type=int, default=128)
     prototype.add_argument("--edge-std-threshold", type=float, default=0.1)
     prototype.add_argument("--edge-cooldown-scale", type=float, default=0.0)
     prototype.add_argument("--cooldown-frames", type=float, default=45.0)
@@ -151,7 +155,7 @@ def main() -> None:
             args.data_dir, args.features, args.geojson, args.source_video, args.output, args.samples_dir,
             args.start_frame, args.end_frame, args.solid_top_k, args.edge_top_k, args.edge_candidates,
             args.edge_std_threshold, args.edge_cooldown_scale, args.cooldown_frames,
-            args.cooldown_penalty, args.hysteresis_penalty, args.max_hold,
+            args.cooldown_penalty, args.hysteresis_penalty, args.max_hold, args.hybrid_binary_weight,
         )
     elif args.command == "prototype":
         download_geojson(args.geojson)

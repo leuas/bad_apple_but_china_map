@@ -3,7 +3,7 @@ from pathlib import Path
 import numpy as np
 
 from badapple_china import matcher
-from badapple_china.features import DARK, EDGE, FINE_ANGLES, LUMINANCE_HIGH, LUMINANCE_LOW, write_feature_bundle
+from badapple_china.features import DARK, EDGE, FINE_ANGLES, FINE_EXT, FINE_PAD, LUMINANCE_HIGH, LUMINANCE_LOW, write_feature_bundle
 from badapple_china.matcher import FeatureIndex, TemporalMatcher
 
 
@@ -114,7 +114,8 @@ def test_edge_cells_use_plain_exact_l2_not_binary_match(tmp_path):
     query[:, 8:] = 1.0
     queries = np.repeat(query.reshape(1, 256), 16, axis=0)
     result = TemporalMatcher(index, edge_candidates=32).match(queries, 0)
-    assert np.all(index.tile_ids[result.indices] == 1)  # the lower-L2 tile wins
+    assert index.tile_ids[result.indices[0]] == 1  # the lower-L2 tile wins the first pick
+    assert index.tile_ids[result.indices[1]] == 0  # ...and a tile is never repeated within a frame
     assert result.edge_cells.all()
 
 
@@ -140,8 +141,13 @@ def test_faiss_solid_search_returns_nearest(tmp_path):
 
 
 def fine_bundle(tmp_path, patch_sets, zero_only=False, name="fine.npz"):
-    """Edge-only index whose stage-2 patches are given directly: (n, angles, 32, 32) uint8."""
+    """Edge-only index whose stage-2 patches are given directly: (n, angles, 32, 32) uint8.
+
+    Each 32x32 window is placed in the middle of a 36x36 patch (edge-replicated padding).
+    """
     patch_sets = np.asarray(patch_sets, dtype=np.uint8)
+    if patch_sets.shape[-1] == 32:
+        patch_sets = np.pad(patch_sets, ((0, 0), (0, 0), (FINE_PAD, FINE_PAD), (FINE_PAD, FINE_PAD)), mode="edge")
     count = len(patch_sets)
     views = np.stack([split_views(0.0, 1.0)] * count)
     valid = np.ones((count, len(FINE_ANGLES)), dtype=bool)
@@ -191,15 +197,15 @@ def test_stage2_hybrid_loss_weighs_binary_mismatch(tmp_path):
     soft = np.zeros((32, 32), dtype=np.uint8)
     soft[:, :16], soft[:, 16:] = 26, 230  # perfect silhouette, soft levels: MSE ~0.0104, 0 mismatches
     crisp = (split_target32() * 255).astype(np.uint8)
-    crisp.reshape(-1)[:41] = 122  # 41 px just across T=120: MSE ~0.0092, 4% mismatches
+    crisp.reshape(-1)[480:521] = 122  # 41 mid-window px (shifts cannot slide them out) just across T=120: MSE ~0.0092, 4% mismatches
     patches = np.zeros((2, len(FINE_ANGLES), 32, 32), dtype=np.uint8)
     patches[0], patches[1] = soft, crisp
     index = fine_bundle(tmp_path, patches, zero_only=True)
     queries, fine_targets = fine_queries(split_target32())
     hybrid = TemporalMatcher(index).match(queries, 0, fine_targets)
-    assert np.all(index.tile_ids[hybrid.indices] == 0)  # the binary term flips the choice
+    assert index.tile_ids[hybrid.indices[0]] == 0  # the binary term flips the choice
     mse_only = TemporalMatcher(index, hybrid_binary_weight=0.0).match(queries, 0, fine_targets)
-    assert np.all(index.tile_ids[mse_only.indices] == 1)
+    assert index.tile_ids[mse_only.indices[0]] == 1
 
 
 def test_target_range_keeps_white_cells_solid(tmp_path):
@@ -239,3 +245,42 @@ def test_solid_cooldown_falls_back_to_least_recently_used_when_pool_is_exhausted
             last_seen[tile] = frame
     assert usage.min() > 0  # every tile is reused once the pool is exhausted
     assert usage.max() / usage.min() < 1.5  # ...evenly, i.e. least-recently-used first
+
+
+def test_stage2_finds_the_best_window_shift(tmp_path):
+    exact = (split_target32() * 255).astype(np.uint8)
+    patch = np.pad(255 - exact, FINE_PAD, mode="edge")  # inverted everywhere...
+    patch[FINE_PAD : FINE_PAD + 32, FINE_PAD + 2 : FINE_PAD + 34] = exact  # ...except a window slid +2 px in x
+    patches = np.stack([patch] * len(FINE_ANGLES))[None]
+    assert patches.shape[-1] == FINE_EXT
+    index = fine_bundle(tmp_path, patches)
+    queries, fine_targets = fine_queries(split_target32())
+    result = TemporalMatcher(index).match(queries[:1].repeat(16, axis=0), 0, fine_targets)
+    assert np.all(result.shifts[:, 0] == 2) and np.all(result.shifts[:, 1] == 0)
+    assert result.mean_absolute_error < 1e-6
+
+
+def test_edge_cells_never_share_a_tile_within_a_frame(tmp_path):
+    # Sixteen identical (e.g. mirror-symmetric) edge cells over twenty equally good tiles.
+    exact = (split_target32() * 255).astype(np.uint8)
+    patches = np.stack([np.stack([exact] * len(FINE_ANGLES))] * 20)
+    index = fine_bundle(tmp_path, patches, zero_only=True)
+    queries, fine_targets = fine_queries(split_target32())
+    matcher_ = TemporalMatcher(index)
+    for frame in range(3):
+        chosen = matcher_.match(queries, frame, fine_targets).indices
+        assert len(set(index.physical_indices[chosen].tolist())) == 16
+
+
+def test_hardest_edge_cell_picks_first(tmp_path):
+    # Tile 0 is a perfect match for cell A and a decent one for cell B; tile 1 only suits B.
+    # B is the harder cell (worse best loss), so it keeps its best tile and A takes the other.
+    exact = (split_target32() * 255).astype(np.uint8)
+    softer = np.clip(exact.astype(np.int32) * 0.8 + 20, 0, 255).astype(np.uint8)
+    patches = np.stack([np.stack([exact] * len(FINE_ANGLES)), np.stack([softer] * len(FINE_ANGLES))])
+    index = fine_bundle(tmp_path, patches, zero_only=True)
+    queries, fine_targets = fine_queries(split_target32())
+    noisy = fine_targets.copy()
+    noisy[1] = np.clip(noisy[1] * 0.8 + 0.1 + 0.05, 0, 1)  # cell 1 is closest to tile 1 (softer)
+    result = TemporalMatcher(index).match(queries, 0, noisy)
+    assert len(set(index.physical_indices[result.indices[:2]].tolist())) == 2

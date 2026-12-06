@@ -88,7 +88,7 @@ def test_cell_metrics_use_one_fixed_threshold():
     edge[15] = True
     result = MatchResult(
         np.zeros(16, dtype=np.int64), 0.0, target.reshape(4, 4, 16, 16), matched.reshape(4, 4, 16, 16), edge,
-        np.zeros(16, dtype=np.float32), np.zeros(16, dtype=np.bool_),
+        np.zeros(16, dtype=np.float32), np.zeros(16, dtype=np.bool_), np.zeros((16, 2), dtype=np.int8),
     )
     binary, raw_mae, types = cell_metrics(result, 128.0)
     assert np.isclose(binary[0], 0.75)
@@ -120,6 +120,10 @@ def test_tiles_are_displayed_as_raw_pixels(tmp_path):
     rotated = cache.get("tiles/raw.jpg", 0, crop=0, angle=15.0)
     window = fine_image(decoded, 0, 15.0).resize((256, 256), Image.Resampling.LANCZOS)
     assert np.array_equal(np.asarray(rotated), np.asarray(window))
+    slid = cache.get("tiles/raw.jpg", 0, crop=0, angle=15.0, shift=(2, -2))
+    slid_window = fine_image(decoded, 0, 15.0, (2, -2)).resize((256, 256), Image.Resampling.LANCZOS)
+    assert np.array_equal(np.asarray(slid), np.asarray(slid_window))
+    assert not np.array_equal(np.asarray(slid), np.asarray(rotated))
 
 
 def test_targets_map_silhouette_to_realistic_luminance():
