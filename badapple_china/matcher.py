@@ -23,7 +23,9 @@ IVF_LISTS = 1024
 IVF_NPROBE = 128
 IVF_MIN_DESCRIPTORS = 100_000
 EDGE_CANDIDATES = 128
-BINARY_CANDIDATES = 64  # extra Top-N by Hamming distance on the thresholded 16x16 descriptors
+# Extra Top-N by Hamming distance on the thresholded 16x16 descriptors. Off by default: on the
+# 28k-tile library it changed Binary Match by under 0.02 points and cost 10-25% more time per frame.
+BINARY_CANDIDATES = 0
 STAGE2_TILES = 48
 HYBRID_BINARY_WEIGHT = 0.22  # benchmarked 0.08 / 0.15 / 0.22 on 200 stratified frames
 MAX_SOLID_SEARCH_K = 4096

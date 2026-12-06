@@ -14,7 +14,7 @@ from pyproj import Transformer
 
 from .features import TARGET_HIGH, TARGET_LOW, crop_box, fine_image
 from .geo import haversine_km
-from .matcher import HYBRID_BINARY_WEIGHT, FeatureIndex, TemporalMatcher
+from .matcher import BINARY_CANDIDATES, HYBRID_BINARY_WEIGHT, FeatureIndex, TemporalMatcher
 
 WIDTH, HEIGHT, FPS = 1920, 1080, 30
 CELL_TYPES = ("solid_dark", "solid_bright", "edge")
@@ -223,6 +223,7 @@ def render_clip(
     hysteresis_penalty: float = 0.012,
     max_hold: int = 18,
     hybrid_binary_weight: float = HYBRID_BINARY_WEIGHT,
+    binary_candidates: int = BINARY_CANDIDATES,
 ) -> Path:
     if end_frame <= start_frame:
         raise ValueError("end_frame must be greater than start_frame")
@@ -244,6 +245,7 @@ def render_clip(
         hysteresis_penalty=hysteresis_penalty,
         max_hold=max_hold,
         hybrid_binary_weight=hybrid_binary_weight,
+        binary_candidates=binary_candidates,
     )
     cache = TileCache(data_dir)
     radar = RadarMap(geojson_path)

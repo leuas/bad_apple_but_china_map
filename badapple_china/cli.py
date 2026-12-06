@@ -9,7 +9,7 @@ from pathlib import Path
 from .catalog import build_catalog, build_targeted_catalog, connect, plan_range
 from .features import append_features, build_features, diagnose_catalog
 from .geo import CHINA_GEOJSON_URL, ChinaProvinces, download_geojson
-from .matcher import HYBRID_BINARY_WEIGHT
+from .matcher import BINARY_CANDIDATES, HYBRID_BINARY_WEIGHT
 from .render import render_clip
 from .targeted import PRESETS, sample_targeted, summarize_plan
 
@@ -118,6 +118,9 @@ def make_parser() -> argparse.ArgumentParser:
     render.add_argument(
         "--hybrid-binary-weight", type=float, default=HYBRID_BINARY_WEIGHT, help="stage-2 loss: MSE + w * binary mismatch"
     )
+    render.add_argument(
+        "--binary-candidates", type=int, default=BINARY_CANDIDATES, help="extra stage-2 candidates by Hamming distance (0 = off)"
+    )
     render.add_argument("--edge-std-threshold", type=float, default=0.1)
     render.add_argument("--edge-cooldown-scale", type=float, default=0.0)
     render.add_argument("--cooldown-frames", type=float, default=45.0)
@@ -203,6 +206,7 @@ def main() -> None:
             args.start_frame, args.end_frame, args.solid_top_k, args.edge_top_k, args.edge_candidates,
             args.edge_std_threshold, args.edge_cooldown_scale, args.cooldown_frames,
             args.cooldown_penalty, args.hysteresis_penalty, args.max_hold, args.hybrid_binary_weight,
+            args.binary_candidates,
         )
     elif args.command == "prototype":
         download_geojson(args.geojson)
