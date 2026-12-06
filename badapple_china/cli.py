@@ -6,12 +6,12 @@ import subprocess
 import sys
 from pathlib import Path
 
-from .catalog import build_catalog, build_targeted_catalog, connect
-from .features import build_features, diagnose_catalog
+from .catalog import build_catalog, build_targeted_catalog, connect, plan_range
+from .features import append_features, build_features, diagnose_catalog
 from .geo import CHINA_GEOJSON_URL, ChinaProvinces, download_geojson
 from .matcher import HYBRID_BINARY_WEIGHT
 from .render import render_clip
-from .targeted import sample_targeted, summarize_plan
+from .targeted import PRESETS, sample_targeted, summarize_plan
 
 DEFAULT_VIDEO_URL = "https://www.youtube.com/watch?v=FtutLA63Cp8"
 
@@ -69,12 +69,20 @@ def make_parser() -> argparse.ArgumentParser:
         "scrape-targeted", help="append ~7,000 high-contrast edge and missing-province tiles (z13-16), resumable"
     )
     add_common_paths(targeted)
-    targeted.add_argument("--edge-tiles", type=int, default=5000, help="complex-edge tiles over lakes, ridges, islands")
-    targeted.add_argument("--province-tiles", type=int, default=400, help="tiles per previously missing province")
-    targeted.add_argument("--seed", type=int, default=2026)
+    targeted.add_argument("--preset", choices=sorted(PRESETS), default="main", help="main batch or the Shanxi top-up")
+    targeted.add_argument("--edge-tiles", type=int, default=None, help="complex-edge tiles (default: the preset's)")
+    targeted.add_argument("--province-tiles", type=int, default=None, help="tiles per province (default: the preset's)")
+    targeted.add_argument("--seed", type=int, default=None)
     targeted.add_argument("--concurrency", type=int, default=32)
     targeted.add_argument("--rate", type=float, default=30.0, help="maximum requests per second per source")
     targeted.add_argument("--dry-run", action="store_true", help="print the plan without touching the catalog")
+
+    append = sub.add_parser(
+        "index-append", help="add a scrape-targeted preset's tiles to an existing index without a full rebuild"
+    )
+    append.add_argument("--data-dir", type=Path, default=Path("data"))
+    append.add_argument("--features", type=Path, default=Path("data/features.npz"))
+    append.add_argument("--preset", choices=sorted(PRESETS), default="shanxi")
 
     index = sub.add_parser("index", help="build fixed-luminance, contrast-filtered 16x16 descriptors")
     index.add_argument("--data-dir", type=Path, default=Path("data"))
@@ -154,19 +162,31 @@ def main() -> None:
     elif args.command == "scrape":
         download_geojson(args.geojson)
         asyncio.run(build_catalog(args.data_dir, args.geojson, args.limit, args.seed, args.concurrency, args.rate))
+    elif args.command == "index-append":
+        db = connect(args.data_dir / "catalog.sqlite3")
+        since, until = plan_range(db, PRESETS[args.preset])
+        db.close()
+        append_features(args.data_dir, args.features, since, until)
     elif args.command == "scrape-targeted":
         download_geojson(args.geojson)
+        preset = PRESETS[args.preset]
+        edge_tiles = preset.edge_tiles if args.edge_tiles is None else args.edge_tiles
+        province_tiles = preset.province_tiles if args.province_tiles is None else args.province_tiles
+        seed = preset.seed if args.seed is None else args.seed
         if args.dry_run:
             db = connect(args.data_dir / "catalog.sqlite3")
             existing = {(z, x, y) for z, x, y in db.execute("SELECT z, x, y FROM tiles WHERE z >= 13")}
             db.close()
-            plan = sample_targeted(ChinaProvinces(args.geojson), existing, args.edge_tiles, args.province_tiles, args.seed)
+            plan = sample_targeted(
+                ChinaProvinces(args.geojson), existing, edge_tiles, province_tiles, seed,
+                preset.edge_features, preset.province_features,
+            )
             print(summarize_plan(plan))
         else:
             asyncio.run(
                 build_targeted_catalog(
-                    args.data_dir, args.geojson, args.edge_tiles, args.province_tiles, args.seed,
-                    args.concurrency, args.rate,
+                    args.data_dir, args.geojson, edge_tiles, province_tiles, seed,
+                    args.concurrency, args.rate, preset,
                 )
             )
     elif args.command == "index":

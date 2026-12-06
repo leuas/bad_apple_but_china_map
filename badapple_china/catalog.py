@@ -14,7 +14,7 @@ from PIL import Image
 from tqdm import tqdm
 
 from .geo import ChinaProvinces, lonlat_to_tile, sample_tiles
-from .targeted import sample_targeted
+from .targeted import PRESETS, Preset, sample_targeted
 
 ESRI_URL = "https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}"
 TERRARIUM_URL = "https://elevation-tiles-prod.s3.amazonaws.com/terrarium/{z}/{x}/{y}.png"
@@ -355,7 +355,13 @@ async def build_catalog(
         )
 
 
-TARGETED_PLAN_KEY = "targeted_plan"
+def plan_range(db: sqlite3.Connection, preset: Preset) -> tuple[int, int]:
+    """Tile ids (since, until] added by a preset's recorded plan."""
+    recorded = db.execute("SELECT value FROM metadata WHERE key=?", (preset.plan_key,)).fetchone()
+    if not recorded:
+        raise RuntimeError(f"no recorded plan for this preset ({preset.plan_key}); run scrape-targeted first")
+    plan = json.loads(recorded[0])
+    return plan["first_new_id"], plan["first_new_id"] + plan["inserted"]
 
 
 def plan_targeted(
@@ -364,18 +370,22 @@ def plan_targeted(
     edge_tiles: int,
     province_tiles: int,
     seed: int,
+    preset: Preset | None = None,
 ) -> dict:
     """Append the targeted tiles as queued rows (existing rows are untouched).
 
     The plan is recorded in ``metadata`` so re-running the command resumes the same rows
     instead of planning another batch.
     """
-    recorded = db.execute("SELECT value FROM metadata WHERE key=?", (TARGETED_PLAN_KEY,)).fetchone()
+    preset = PRESETS["main"] if preset is None else preset
+    recorded = db.execute("SELECT value FROM metadata WHERE key=?", (preset.plan_key,)).fetchone()
     if recorded:
         return json.loads(recorded[0])
     existing = {(z, x, y) for z, x, y in db.execute("SELECT z, x, y FROM tiles WHERE z >= 13")}
     first_new_id = db.execute("SELECT COALESCE(MAX(id), 0) FROM tiles").fetchone()[0]
-    rows = sample_targeted(provinces, existing, edge_tiles, province_tiles, seed)
+    rows = sample_targeted(
+        provinces, existing, edge_tiles, province_tiles, seed, preset.edge_features, preset.province_features
+    )
     inserted = 0
     for row in rows:
         inserted += db.execute(
@@ -389,7 +399,7 @@ def plan_targeted(
         "province_tiles": province_tiles,
         "seed": seed,
     }
-    db.execute("INSERT INTO metadata (key, value) VALUES (?, ?)", (TARGETED_PLAN_KEY, json.dumps(plan)))
+    db.execute("INSERT INTO metadata (key, value) VALUES (?, ?)", (preset.plan_key, json.dumps(plan)))
     db.commit()
     return plan
 
@@ -402,10 +412,11 @@ async def build_targeted_catalog(
     seed: int,
     concurrency: int,
     rate: float,
+    preset: Preset | None = None,
 ) -> None:
     """Plan (once) and download the targeted tiles; rerun the same command to resume."""
     db = connect(data_dir / "catalog.sqlite3")
-    plan = plan_targeted(db, ChinaProvinces(geojson_path), edge_tiles, province_tiles, seed)
+    plan = plan_targeted(db, ChinaProvinces(geojson_path), edge_tiles, province_tiles, seed, preset)
     total = db.execute("SELECT COUNT(*) FROM tiles").fetchone()[0]
     since = plan["first_new_id"]
     print(f"targeted plan: {plan['inserted']:,} new tiles (ids > {since}); catalog now {total:,} rows")
@@ -416,11 +427,10 @@ async def build_targeted_catalog(
     ).fetchone()[0]
     print(f"targeted tiles complete: {done:,}/{plan['inserted']:,} usable")
     summary = db.execute(
-        """SELECT province, COUNT(*) FROM tiles WHERE id > ? AND status='downloaded' AND province IN
-           ('北京市','天津市','宁夏回族自治区','河南省','澳门特别行政区') GROUP BY province""",
+        "SELECT province, COUNT(*) FROM tiles WHERE id > ? AND status='downloaded' GROUP BY province ORDER BY 2 DESC",
         (since,),
     ).fetchall()
-    print("previously missing provinces:", {name: count for name, count in summary})
+    print("downloaded by province:", {name: count for name, count in summary})
     db.close()
     if done != plan["inserted"]:
         raise RuntimeError(f"{plan['inserted'] - done:,} tiles are incomplete; rerun the same command to retry them")

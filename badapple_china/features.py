@@ -313,10 +313,11 @@ def _tile_bytes(db: sqlite3.Connection, row: sqlite3.Row, data_dir: Path) -> byt
     return bytes(blob)
 
 
-def _select_rows(db: sqlite3.Connection) -> list[sqlite3.Row]:
+def _select_rows(db: sqlite3.Connection, since_id: int = 0, until_id: int | None = None) -> list[sqlite3.Row]:
     rows = db.execute(
         """SELECT id, image_path, lon, lat, province, elevation_m
-           FROM tiles WHERE status='downloaded' AND elevation_m IS NOT NULL ORDER BY id"""
+           FROM tiles WHERE status='downloaded' AND elevation_m IS NOT NULL AND id > ? AND id <= ? ORDER BY id""",
+        (since_id, 2**62 if until_id is None else until_id),
     ).fetchall()
     if not rows:
         raise RuntimeError("no downloaded tiles with elevation; run scrape first")
@@ -354,11 +355,22 @@ def _save_view_cache(data_dir: Path, table: ViewTable) -> None:
     )
 
 
-def collect_views(data_dir: Path, workers: int | None = None, use_cache: bool = True) -> ViewTable:
-    """Read every tile once and measure all of its candidate views (cached on disk)."""
+def collect_views(
+    data_dir: Path,
+    workers: int | None = None,
+    use_cache: bool = True,
+    since_id: int = 0,
+    until_id: int | None = None,
+) -> ViewTable:
+    """Read every tile once and measure all of its candidate views (cached on disk).
+
+    ``since_id``/``until_id`` restrict the catalog to a slice of tile ids; a slice never
+    reads or writes the full-catalog cache.
+    """
     db = sqlite3.connect(data_dir / "catalog.sqlite3")
     db.row_factory = sqlite3.Row
-    rows = _select_rows(db)
+    rows = _select_rows(db, since_id, until_id)
+    use_cache = use_cache and since_id == 0 and until_id is None
     if use_cache:
         cached = _load_view_cache(data_dir, rows)
         if cached is not None:
@@ -608,6 +620,84 @@ def diagnose_catalog(data_dir: Path) -> dict[str, int]:
     return counts
 
 
+def _view_metadata(table: ViewTable, selected: np.ndarray) -> dict[str, np.ndarray]:
+    """Per-base-view catalog columns and measurements for the selected views."""
+    selected_rows = table.view_rows[selected]
+
+    def column(name: str, dtype=None) -> np.ndarray:
+        return np.asarray([row[name] for row in table.rows], dtype=dtype)[selected_rows]
+
+    return {
+        "tile_ids": column("id", np.int64),
+        "paths": column("image_path"),
+        "lons": column("lon", np.float64),
+        "lats": column("lat", np.float64),
+        "provinces": column("province"),
+        "elevations": column("elevation_m", np.float32),
+        "crops": table.crops[selected],
+        "chroma": table.chroma[selected],
+        "texture": table.texture[selected],
+        "laplacian": table.laplacian[selected],
+    }
+
+
+METADATA_FIELDS = ("tile_ids", "paths", "lons", "lats", "provinces", "elevations", "crops", "chroma", "texture", "laplacian")
+
+
+def append_features(
+    data_dir: Path, features_path: Path, since_id: int, until_id: int | None = None, bright_views: int = 2500
+) -> int:
+    """Add the views of tiles ``since_id < id <= until_id`` to an existing index (seconds, not a rebuild).
+
+    The new tiles go through the same classification, artifact filters and stage-2 patch
+    build as a full build. Every artifact-free edge view and neutral-white solid view is
+    appended (up to the bright cap); solid-dark views are not, because that pool is a
+    fixed-size ranking of the whole library. Tiles already in the index are skipped, so a
+    rerun changes nothing. Returns the number of appended base views.
+    """
+    bundle = {key: np.asarray(value) for key, value in np.load(features_path).items()}
+    if int(bundle["schema_version"][0]) != SCHEMA_VERSION:
+        raise RuntimeError("feature index schema is obsolete; rebuild it with the index command")
+    table = collect_views(data_dir, use_cache=False, since_id=since_id, until_id=until_id)
+    classes, means, _ = classify_views(table.views)
+    flags = artifact_flags(table)
+    usable = ~(flags["clipped"] | flags["blurry"] | flags["seam"])
+    room = max(0, bright_views - int(np.sum(bundle["kinds"] == BRIGHT)))
+    selected, _ = select_views(classes, means, table.chroma, table.texture, usable, 0, room)
+    new_tiles = np.asarray([table.rows[row]["id"] for row in table.view_rows[selected]])
+    selected = selected[~np.isin(new_tiles, bundle["tile_ids"])]
+    if len(selected) == 0:
+        print("nothing to append: the new tiles are already indexed or produced no usable views")
+        return 0
+    selected_classes = classes[selected]
+    metadata = _view_metadata(table, selected)
+    edge_positions = np.flatnonzero(selected_classes == EDGE)
+    fine_patches, fine_valid = build_fine_patches(
+        data_dir, table.rows, table.view_rows[selected][edge_positions], table.crops[selected][edge_positions]
+    )
+    merged = {field: np.concatenate([bundle[field], metadata[field]]) for field in METADATA_FIELDS}
+    physical = len(set(merged["tile_ids"].tolist()))
+    temporary = features_path.with_name(features_path.stem + ".appending.npz")
+    write_feature_bundle(
+        temporary,
+        np.concatenate([bundle["views"].reshape(-1, 256), table.views[selected].reshape(-1, 256)]),
+        np.concatenate([bundle["kinds"], selected_classes.astype(np.uint8)]),
+        merged,
+        physical,
+        bool(bundle["augment_d4"][0]),
+        float(bundle["binary_threshold"][0]),
+        np.concatenate([bundle["fine_patches"], fine_patches]),
+        np.concatenate([bundle["fine_valid"], fine_valid]),
+    )
+    temporary.replace(features_path)
+    counts = {name: int(np.sum(selected_classes == code)) for code, name in enumerate(CLASS_NAMES) if code}
+    print(
+        f"appended {len(selected):,} base views from {len(set(metadata['tile_ids'].tolist())):,} tiles {counts}; "
+        f"index now {physical:,} physical tiles; {features_path}"
+    )
+    return len(selected)
+
+
 def build_features(
     data_dir: Path,
     output: Path,
@@ -631,22 +721,7 @@ def build_features(
         f"dark={int(info['textureless_dark_excluded']):,}, bright={int(info['textureless_bright_excluded']):,}"
     )
     selected_rows = table.view_rows[selected]
-
-    def column(name: str, dtype=None) -> np.ndarray:
-        return np.asarray([row[name] for row in table.rows], dtype=dtype)[selected_rows]
-
-    metadata = {
-        "tile_ids": column("id", np.int64),
-        "paths": column("image_path"),
-        "lons": column("lon", np.float64),
-        "lats": column("lat", np.float64),
-        "provinces": column("province"),
-        "elevations": column("elevation_m", np.float32),
-        "crops": table.crops[selected],
-        "chroma": table.chroma[selected],
-        "texture": table.texture[selected],
-        "laplacian": table.laplacian[selected],
-    }
+    metadata = _view_metadata(table, selected)
     physical = len(set(metadata["tile_ids"].tolist()))
     selected_classes = classes[selected]
     edge_positions = np.flatnonzero(selected_classes == EDGE)

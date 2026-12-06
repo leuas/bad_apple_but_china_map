@@ -17,6 +17,7 @@ from badapple_china.features import (
     TARGET_HIGH,
     ViewTable,
     apply_d4,
+    append_features,
     artifact_flags,
     build_features,
     classify_tile,
@@ -330,3 +331,34 @@ def test_stage2_windows_are_checked_for_seams_before_rotation():
     for angle in FINE_ANGLES:  # a vertical seam crosses every window, however it is rotated
         assert fine_window_seam_span(tile.astype(np.float32), 5, angle) >= 0.45
         assert fine_window_seam_span(clean.astype(np.float32), 5, angle) < 0.45
+
+
+def test_append_matches_a_full_rebuild_for_new_edge_and_bright_tiles(tmp_path):
+    data_dir = tmp_path / "data"
+    db = make_catalog(data_dir)
+    db.execute("UPDATE tiles SET status='queued' WHERE id IN (3, 4)")  # bright.png and contrast.png arrive later
+    db.commit()
+    partial = data_dir / "partial.npz"
+    build_features(data_dir, partial, augment_d4=True, use_cache=False)
+    db.execute("UPDATE tiles SET status='downloaded' WHERE id IN (3, 4)")
+    db.commit()
+    db.close()
+    full = data_dir / "full.npz"
+    build_features(data_dir, full, augment_d4=True, use_cache=False)
+
+    assert append_features(data_dir, partial, since_id=2, until_id=4) > 0
+    assert append_features(data_dir, partial, since_id=2, until_id=4) == 0  # a rerun changes nothing
+
+    def views(path):
+        bundle = np.load(path)
+        keep = bundle["kinds"] != DARK  # appending never touches the fixed-size solid-dark pool
+        return sorted(
+            (int(t), int(c), v.tobytes()) for t, c, v in zip(bundle["tile_ids"][keep], bundle["crops"][keep], bundle["views"][keep])
+        )
+
+    assert views(partial) == views(full)
+    merged, reference = np.load(partial), np.load(full)
+    assert int(merged["base_tile_count"][0]) == int(reference["base_tile_count"][0])
+    index = FeatureIndex(partial)  # the appended bundle is a valid index
+    assert index.fine_patches.shape[0] == index.edge_count // 8
+    assert index.edge_binary_index.ntotal == index.edge_count

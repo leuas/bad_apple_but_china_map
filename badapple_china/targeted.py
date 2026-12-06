@@ -86,6 +86,38 @@ PROVINCE_FEATURES: dict[str, tuple[Feature, ...]] = {
 }
 
 
+# Shanxi never won a cell in the video: only 6 of its 22 tiles were clean, so add water/salt/ridge edges.
+SHANXI_FEATURES: dict[str, tuple[Feature, ...]] = {
+    "山西省": (
+        Feature("yuncheng salt lake xiechi", 110.99, 34.98, 0.12, 0.05, 1.5),
+        Feature("fenhe reservoir", 111.93, 38.05, 0.07, 0.07),
+        Feature("wanjiazhai reservoir", 111.25, 39.57, 0.06, 0.06),
+        Feature("yellow river hequ-baode canyon", 111.10, 39.10, 0.08, 0.20),
+        Feature("yellow river linxian-shilou canyon", 110.90, 37.50, 0.08, 0.40),
+        Feature("yellow river hukou-jixian canyon", 110.45, 36.10, 0.06, 0.25),
+        Feature("yellow river hejin gorge", 110.70, 35.40, 0.08, 0.20),
+    )
+}
+
+
+@dataclass(frozen=True)
+class Preset:
+    """A named batch of targeted tiles; its plan is recorded once under ``plan_key``."""
+
+    plan_key: str
+    edge_tiles: int
+    province_tiles: int
+    seed: int
+    edge_features: tuple[Feature, ...]
+    province_features: dict[str, tuple[Feature, ...]]
+
+
+PRESETS = {
+    "main": Preset("targeted_plan", 5000, 400, 2026, EDGE_FEATURES, PROVINCE_FEATURES),
+    "shanxi": Preset("targeted_plan:shanxi", 0, 380, 2027, EDGE_FEATURES, SHANXI_FEATURES),
+}
+
+
 def _fill(
     provinces: ChinaProvinces,
     features: tuple[Feature, ...],
@@ -100,6 +132,8 @@ def _fill(
     Each feature gets its weighted share; a feature whose Gaussian pool saturates widens its
     spread slowly, and any quota it still cannot fill is offered to the other features.
     """
+    if quota <= 0:
+        return []
     total = sum(feature.weight for feature in features)
     shares = {feature.name: round(quota * feature.weight / total) for feature in features}
     shares[features[0].name] += quota - sum(shares.values())

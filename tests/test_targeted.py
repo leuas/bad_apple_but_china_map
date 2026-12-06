@@ -2,9 +2,9 @@ import json
 
 import pytest
 
-from badapple_china.catalog import connect, plan_targeted
+from badapple_china.catalog import connect, plan_range, plan_targeted
 from badapple_china.geo import ChinaProvinces, lonlat_to_tile
-from badapple_china.targeted import Feature, sample_targeted, summarize_plan
+from badapple_china.targeted import PRESETS, Feature, Preset, sample_targeted, summarize_plan
 
 
 def square(name, code, west, south, east, north):
@@ -55,7 +55,7 @@ def test_targeted_plan_appends_rows_once_and_resumes(provinces, tmp_path, monkey
     monkeypatch.setattr(
         catalog,
         "sample_targeted",
-        lambda p, e, n, k, s: sample_targeted(p, e, n, k, s, edge_features=EDGE, province_features=SMALL),
+        lambda p, e, n, k, s, *_: sample_targeted(p, e, n, k, s, edge_features=EDGE, province_features=SMALL),
     )
     db = connect(tmp_path / "catalog.sqlite3")
     x, y = lonlat_to_tile(101.0, 31.0, 13)
@@ -70,3 +70,24 @@ def test_targeted_plan_appends_rows_once_and_resumes(provinces, tmp_path, monkey
     assert db.execute("SELECT COUNT(*) FROM tiles WHERE id > 1 AND status='queued'").fetchone()[0] == plan["inserted"]
     again = plan_targeted(db, provinces, 120, 20, seed=4)  # a rerun resumes, it never plans a second batch
     assert again == plan and db.execute("SELECT COUNT(*) FROM tiles").fetchone()[0] == count
+
+
+def test_province_only_preset_plans_a_separate_batch_and_reports_its_id_range(provinces, tmp_path):
+    db = connect(tmp_path / "catalog.sqlite3")
+    main = Preset("targeted_plan", 100, 10, 1, EDGE, SMALL)
+    top_up = Preset("targeted_plan:top_up", 0, 30, 2, EDGE, {"甲省": (Feature("reservoir", 101.0, 31.0, 0.2, 0.2),)})
+    first = plan_targeted(db, provinces, 100, 10, 1, main)
+    second = plan_targeted(db, provinces, 0, 30, 2, top_up)
+    assert second["first_new_id"] == first["first_new_id"] + first["inserted"]  # a second batch, not a replay
+    assert second["inserted"] == 30
+    since, until = plan_range(db, top_up)
+    assert db.execute("SELECT COUNT(*), MIN(province), MAX(province) FROM tiles WHERE id > ? AND id <= ?", (since, until)).fetchone()[:] == (30, "甲省", "甲省")
+    assert plan_targeted(db, provinces, 0, 30, 2, top_up) == second
+    with pytest.raises(RuntimeError):
+        plan_range(db, Preset("targeted_plan:none", 0, 1, 1, EDGE, SMALL))
+
+
+def test_shipped_presets_cover_the_missing_provinces():
+    assert set(PRESETS["main"].province_features) == {"北京市", "天津市", "宁夏回族自治区", "河南省", "澳门特别行政区"}
+    assert set(PRESETS["shanxi"].province_features) == {"山西省"} and PRESETS["shanxi"].edge_tiles == 0
+    assert all(f.zooms == (13, 14, 15) for f in PRESETS["shanxi"].province_features["山西省"])

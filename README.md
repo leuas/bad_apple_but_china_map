@@ -50,7 +50,7 @@ python -m badapple_china.cli download-video
 python -m badapple_china.cli render --source-video data/bad_apple_source.mp4
 ```
 
-`scrape-targeted` appends rows to the existing catalog (never touching old ones), records its plan in the `metadata` table, and resumes from that plan when re-run. `--dry-run` prints the plan. It honours `HTTP_PROXY`/`HTTPS_PROXY`. Rebuild the index afterwards.
+`scrape-targeted` appends rows to the existing catalog (never touching old ones), records its plan in the `metadata` table, and resumes from that plan when re-run. `--dry-run` prints the plan. It honours `HTTP_PROXY`/`HTTPS_PROXY`. `--preset shanxi` adds a 380-tile Shanxi top-up as a second recorded batch. Afterwards `index-append --preset shanxi` adds just those tiles' edge and neutral-white views (with their stage-2 patches) to `data/features.npz` in seconds; a full `index` rebuild is only needed after changing the extraction rules.
 
 Use `python -m badapple_china.cli <command> --help` for all controls. `render` exposes separate solid/edge Top-K values, edge classification, cooldown, hysteresis, and maximum hold. D4 augmentation is enabled by default and can be disabled with `--no-augment-d4`. A local source can be supplied with `prototype --source-video /path/to/video` if YouTube requires cookies in your region.
 
