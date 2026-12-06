@@ -6,11 +6,12 @@ import subprocess
 import sys
 from pathlib import Path
 
-from .catalog import build_catalog
+from .catalog import build_catalog, build_targeted_catalog, connect
 from .features import build_features, diagnose_catalog
-from .geo import CHINA_GEOJSON_URL, download_geojson
+from .geo import CHINA_GEOJSON_URL, ChinaProvinces, download_geojson
 from .matcher import HYBRID_BINARY_WEIGHT
 from .render import render_clip
+from .targeted import sample_targeted, summarize_plan
 
 DEFAULT_VIDEO_URL = "https://www.youtube.com/watch?v=FtutLA63Cp8"
 
@@ -63,6 +64,17 @@ def make_parser() -> argparse.ArgumentParser:
     scrape.add_argument("--seed", type=int, default=2025)
     scrape.add_argument("--concurrency", type=int, default=16)
     scrape.add_argument("--rate", type=float, default=8.0, help="maximum requests per second per source")
+
+    targeted = sub.add_parser(
+        "scrape-targeted", help="append ~7,000 high-contrast edge and missing-province tiles (z13-16), resumable"
+    )
+    add_common_paths(targeted)
+    targeted.add_argument("--edge-tiles", type=int, default=5000, help="complex-edge tiles over lakes, ridges, islands")
+    targeted.add_argument("--province-tiles", type=int, default=400, help="tiles per previously missing province")
+    targeted.add_argument("--seed", type=int, default=2026)
+    targeted.add_argument("--concurrency", type=int, default=32)
+    targeted.add_argument("--rate", type=float, default=30.0, help="maximum requests per second per source")
+    targeted.add_argument("--dry-run", action="store_true", help="print the plan without touching the catalog")
 
     index = sub.add_parser("index", help="build fixed-luminance, contrast-filtered 16x16 descriptors")
     index.add_argument("--data-dir", type=Path, default=Path("data"))
@@ -142,6 +154,21 @@ def main() -> None:
     elif args.command == "scrape":
         download_geojson(args.geojson)
         asyncio.run(build_catalog(args.data_dir, args.geojson, args.limit, args.seed, args.concurrency, args.rate))
+    elif args.command == "scrape-targeted":
+        download_geojson(args.geojson)
+        if args.dry_run:
+            db = connect(args.data_dir / "catalog.sqlite3")
+            existing = {(z, x, y) for z, x, y in db.execute("SELECT z, x, y FROM tiles WHERE z >= 13")}
+            db.close()
+            plan = sample_targeted(ChinaProvinces(args.geojson), existing, args.edge_tiles, args.province_tiles, args.seed)
+            print(summarize_plan(plan))
+        else:
+            asyncio.run(
+                build_targeted_catalog(
+                    args.data_dir, args.geojson, args.edge_tiles, args.province_tiles, args.seed,
+                    args.concurrency, args.rate,
+                )
+            )
     elif args.command == "index":
         build_features(
             args.data_dir, args.output, args.augment_d4, args.dark_views, args.bright_views, not args.no_view_cache

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import io
+import json
 import sqlite3
 import time
 from dataclasses import dataclass
@@ -13,6 +14,7 @@ from PIL import Image
 from tqdm import tqdm
 
 from .geo import ChinaProvinces, lonlat_to_tile, sample_tiles
+from .targeted import sample_targeted
 
 ESRI_URL = "https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}"
 TERRARIUM_URL = "https://elevation-tiles-prod.s3.amazonaws.com/terrarium/{z}/{x}/{y}.png"
@@ -150,19 +152,25 @@ async def download_imagery(
     target_count: int,
     concurrency: int = 16,
     rate: float = 8.0,
+    since_id: int = 0,
 ) -> None:
+    """Download imagery for rows with ``id > since_id`` among the first ``target_count`` rows."""
     rows = db.execute(
-        """SELECT * FROM tiles WHERE status != 'downloaded'
+        """SELECT * FROM tiles WHERE status != 'downloaded' AND id > ?
            AND id IN (SELECT id FROM tiles ORDER BY id LIMIT ?)
            ORDER BY id""",
-        (target_count,),
+        (since_id, target_count),
     ).fetchall()
     if not rows:
         return
-    already_done = target_count - len(rows)
+    scope = db.execute(
+        "SELECT COUNT(*) FROM tiles WHERE id > ? AND id IN (SELECT id FROM tiles ORDER BY id LIMIT ?)",
+        (since_id, target_count),
+    ).fetchone()[0]
+    already_done = scope - len(rows)
     failures = 0
     progress = tqdm(
-        total=target_count,
+        total=scope,
         initial=already_done,
         desc="Esri imagery",
         unit="tile",
@@ -176,7 +184,8 @@ async def download_imagery(
     limiter = RateLimiter(rate)
     semaphore = asyncio.Semaphore(concurrency)
     connector = aiohttp.TCPConnector(limit=concurrency)
-    async with aiohttp.ClientSession(timeout=timeout, headers=headers, connector=connector) as session:
+    # trust_env lets an exported HTTP(S)_PROXY carry the downloads.
+    async with aiohttp.ClientSession(timeout=timeout, headers=headers, connector=connector, trust_env=True) as session:
         async def bounded(row: sqlite3.Row) -> DownloadResult:
             async with semaphore:
                 return await _download_image(row, data_dir, session, limiter)
@@ -239,7 +248,7 @@ async def download_elevations(
     connector = aiohttp.TCPConnector(limit=concurrency)
     cache = data_dir / "elevation" / str(elevation_zoom)
 
-    async with aiohttp.ClientSession(timeout=timeout, headers=headers, connector=connector) as session:
+    async with aiohttp.ClientSession(timeout=timeout, headers=headers, connector=connector, trust_env=True) as session:
         async def get_tile(x: int, y: int) -> tuple[tuple[int, int], bytes | Exception]:
             destination = cache / str(x) / f"{y}.png"
             if destination.exists():
@@ -344,3 +353,74 @@ async def build_catalog(
             f"requested {count:,} usable tiles but only {good:,} have imagery and elevation; "
             "rerun the same scrape command to retry incomplete downloads"
         )
+
+
+TARGETED_PLAN_KEY = "targeted_plan"
+
+
+def plan_targeted(
+    db: sqlite3.Connection,
+    provinces: ChinaProvinces,
+    edge_tiles: int,
+    province_tiles: int,
+    seed: int,
+) -> dict:
+    """Append the targeted tiles as queued rows (existing rows are untouched).
+
+    The plan is recorded in ``metadata`` so re-running the command resumes the same rows
+    instead of planning another batch.
+    """
+    recorded = db.execute("SELECT value FROM metadata WHERE key=?", (TARGETED_PLAN_KEY,)).fetchone()
+    if recorded:
+        return json.loads(recorded[0])
+    existing = {(z, x, y) for z, x, y in db.execute("SELECT z, x, y FROM tiles WHERE z >= 13")}
+    first_new_id = db.execute("SELECT COALESCE(MAX(id), 0) FROM tiles").fetchone()[0]
+    rows = sample_targeted(provinces, existing, edge_tiles, province_tiles, seed)
+    inserted = 0
+    for row in rows:
+        inserted += db.execute(
+            "INSERT OR IGNORE INTO tiles (z,x,y,lon,lat,province,province_code,sample_zone) VALUES (?,?,?,?,?,?,?,?)",
+            row,
+        ).rowcount
+    plan = {
+        "first_new_id": first_new_id,
+        "inserted": inserted,
+        "edge_tiles": edge_tiles,
+        "province_tiles": province_tiles,
+        "seed": seed,
+    }
+    db.execute("INSERT INTO metadata (key, value) VALUES (?, ?)", (TARGETED_PLAN_KEY, json.dumps(plan)))
+    db.commit()
+    return plan
+
+
+async def build_targeted_catalog(
+    data_dir: Path,
+    geojson_path: Path,
+    edge_tiles: int,
+    province_tiles: int,
+    seed: int,
+    concurrency: int,
+    rate: float,
+) -> None:
+    """Plan (once) and download the targeted tiles; rerun the same command to resume."""
+    db = connect(data_dir / "catalog.sqlite3")
+    plan = plan_targeted(db, ChinaProvinces(geojson_path), edge_tiles, province_tiles, seed)
+    total = db.execute("SELECT COUNT(*) FROM tiles").fetchone()[0]
+    since = plan["first_new_id"]
+    print(f"targeted plan: {plan['inserted']:,} new tiles (ids > {since}); catalog now {total:,} rows")
+    await download_imagery(db, data_dir, total, concurrency, rate, since_id=since)
+    await download_elevations(db, data_dir, total, concurrency=min(12, concurrency), rate=rate)
+    done = db.execute(
+        "SELECT COUNT(*) FROM tiles WHERE id > ? AND status='downloaded' AND elevation_m IS NOT NULL", (since,)
+    ).fetchone()[0]
+    print(f"targeted tiles complete: {done:,}/{plan['inserted']:,} usable")
+    summary = db.execute(
+        """SELECT province, COUNT(*) FROM tiles WHERE id > ? AND status='downloaded' AND province IN
+           ('北京市','天津市','宁夏回族自治区','河南省','澳门特别行政区') GROUP BY province""",
+        (since,),
+    ).fetchall()
+    print("previously missing provinces:", {name: count for name, count in summary})
+    db.close()
+    if done != plan["inserted"]:
+        raise RuntimeError(f"{plan['inserted'] - done:,} tiles are incomplete; rerun the same command to retry them")

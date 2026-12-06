@@ -23,6 +23,7 @@ IVF_LISTS = 1024
 IVF_NPROBE = 128
 IVF_MIN_DESCRIPTORS = 100_000
 EDGE_CANDIDATES = 128
+BINARY_CANDIDATES = 64  # extra Top-N by Hamming distance on the thresholded 16x16 descriptors
 STAGE2_TILES = 48
 HYBRID_BINARY_WEIGHT = 0.22  # benchmarked 0.08 / 0.15 / 0.22 on 200 stratified frames
 MAX_SOLID_SEARCH_K = 4096
@@ -139,6 +140,7 @@ class FeatureIndex:
         if self.solid_count:
             self.solid_index.add(_normalize(self.base_views[solid_base]))
         self.edge_index = None
+        self.edge_binary_index = None
         if self.edge_count == 0:
             print("matcher backend: FAISS IndexFlatL2 (solids only)")
             return
@@ -163,6 +165,21 @@ class FeatureIndex:
             self.edge_index = faiss.IndexFlatL2(256)
             self.edge_index.add(self._expanded(edge_base))
             print("matcher backend: FAISS IndexFlatL2 (small index)")
+        self._build_binary(edge_base)
+
+    def _pack_binary(self, views: np.ndarray) -> np.ndarray:
+        """Threshold raw luminance at the fixed binary threshold and pack to 32 bytes per view."""
+        return np.packbits(views.reshape(len(views), 256) >= self.binary_threshold, axis=1)
+
+    def _build_binary(self, edge_base: np.ndarray) -> None:
+        """Exact Hamming index over the same descriptors the metric binarizes (about 32 B each)."""
+        import faiss  # type: ignore
+
+        self.edge_binary_index = faiss.IndexBinaryFlat(256)
+        chunk = 20_000
+        for start in range(0, len(edge_base), chunk):
+            views = self.base_views[edge_base[start : start + chunk]]
+            self.edge_binary_index.add(self._pack_binary(d4_variants(views) if self.augment_d4 else views))
 
     def features_of(self, indices) -> np.ndarray:
         """Exact normalized descriptors for global descriptor ids."""
@@ -184,6 +201,12 @@ class FeatureIndex:
         distances, indices = self.edge_index.search(np.ascontiguousarray(queries, dtype=np.float32), k)
         indices = np.where(indices >= 0, indices + self.solid_count, -1)
         return distances / 256.0, indices
+
+    def search_edge_binary(self, queries: np.ndarray, k: int) -> np.ndarray:
+        """Global ids of the ``k`` edge descriptors nearest in Hamming distance to each query."""
+        bits = np.packbits(np.asarray(queries) * 255.0 >= self.binary_threshold, axis=1)
+        _, indices = self.edge_binary_index.search(np.ascontiguousarray(bits), min(k, self.edge_count))
+        return np.where(indices >= 0, indices + self.solid_count, -1)
 
 
 class TemporalMatcher:
@@ -210,6 +233,7 @@ class TemporalMatcher:
         hybrid_binary_weight: float = HYBRID_BINARY_WEIGHT,
         stage2_tiles: int = STAGE2_TILES,
         unique_edge_tiles: bool = True,
+        binary_candidates: int = BINARY_CANDIDATES,
     ):
         if solid_top_k < 1 or edge_top_k < 1:
             raise ValueError("solid_top_k and edge_top_k must be at least 1")
@@ -227,6 +251,7 @@ class TemporalMatcher:
         self.hybrid_binary_weight = hybrid_binary_weight
         self.stage2_tiles = stage2_tiles
         self.unique_edge_tiles = unique_edge_tiles
+        self.binary_candidates = binary_candidates
         self.edge_std_threshold = edge_std_threshold
         self.edge_cooldown_scale = edge_cooldown_scale
         self.cooldown_frames = cooldown_frames
@@ -256,6 +281,24 @@ class TemporalMatcher:
         return edge
 
     # -- edge candidates ------------------------------------------------------------
+
+    def edge_shortlist(self, queries: np.ndarray) -> list[np.ndarray]:
+        """Per query: the Top-N by L2 (IVF-SQ) united with the Top-M by Hamming distance.
+
+        The L2 list finds similar luminance; the Hamming list finds the same silhouette even
+        when its grey levels differ. Both feed stage 2, which scores the metric directly.
+        """
+        _, by_l2 = self.index.search_edge(queries, self.edge_candidates)
+        if not self.binary_candidates or self.index.edge_binary_index is None:
+            return [row[row >= 0] for row in by_l2]
+        by_hamming = self.index.search_edge_binary(queries, self.binary_candidates)
+        merged = []
+        for l2_row, hamming_row in zip(by_l2, by_hamming):
+            row = np.concatenate([l2_row, hamming_row])
+            row = row[row >= 0]
+            _, first = np.unique(row, return_index=True)
+            merged.append(row[np.sort(first)])
+        return merged
 
     def _l2_ranked(self, query: np.ndarray, candidates: np.ndarray) -> "EdgeRanking":
         """Distinct tiles ordered by exact float L2 (fallback when no stage-2 patches exist)."""
@@ -306,6 +349,8 @@ class TemporalMatcher:
         rows = index.fine_row_of_base[index.base_of[valid]]
         raw = index.fine_patches[rows]  # (n, angles, 36, 36), untransformed
         slots = index.fine_valid[rows]
+        if not slots.any():
+            slots = np.ones_like(slots)  # every window of every candidate crosses a seam: score them anyway
         transforms = index.transforms[valid]
         target = target32.reshape(FINE_PATCH, FINE_PATCH)
         target_bin = target * 255.0 >= BINARY_THRESHOLD
@@ -316,6 +361,9 @@ class TemporalMatcher:
         best_loss = loss_a[np.arange(len(valid)), best_slot]
         physical = index.physical_indices[valid]
         order = np.argsort(best_loss, kind="stable")
+        order = order[np.isfinite(best_loss[order])]  # candidates whose every window crosses a seam drop out
+        if not len(order):
+            order = np.argsort(best_loss, kind="stable")
         _, first = np.unique(physical[order], return_index=True)
         chosen = order[np.sort(first)][: self.stage2_tiles]
         count = len(chosen)
@@ -371,7 +419,7 @@ class TemporalMatcher:
         edge_list = np.flatnonzero(edge_cells)
         rankings: dict[int, EdgeRanking] = {}
         if len(edge_list):
-            _, shortlist = index.search_edge(queries[edge_list], self.edge_candidates)
+            shortlist = self.edge_shortlist(queries[edge_list])
             for offset, cell in enumerate(edge_list):
                 rankings[int(cell)] = (
                     self._stage2_ranked(fine_targets[cell], shortlist[offset])

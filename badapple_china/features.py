@@ -16,7 +16,7 @@ LUMINANCE_LOW = 0.0
 LUMINANCE_HIGH = 255.0
 CROP_SIZE = 160
 CROP_OFFSETS = (0, 48, 96)
-SCHEMA_VERSION = 8
+SCHEMA_VERSION = 9
 CLASS_NAMES = ("rejected", "solid_dark", "solid_bright", "edge")
 DARK, BRIGHT, EDGE = 1, 2, 3
 
@@ -104,6 +104,19 @@ def fine_image(image: Image.Image, crop: int, angle: float, shift: tuple[int, in
     return _rotated_window(image, crop, angle, central, (shift[0] * scale, shift[1] * scale))
 
 
+def fine_window_seam_span(gray: np.ndarray, crop: int, angle: float) -> float:
+    """Seam coverage of the tile-frame square under a stage-2 window.
+
+    A straight mosaic seam in the source is axis-aligned in the tile (or the 45 degree case the
+    detector also checks), so it is measured before the window is rotated; rotating it
+    would turn the seam oblique, which the detector cannot see, yet it would still show.
+    """
+    side = fine_window(crop, angle, gray.shape[1])
+    cx, cy = fine_center(crop, angle, gray.shape[1])
+    x0, y0 = round(cx - side / 2), round(cy - side / 2)
+    return seam_span(gray[y0 : y0 + side, x0 : x0 + side])
+
+
 def fine_extended_patch(gray: Image.Image, crop: int, angle: float) -> np.ndarray:
     """The 36x36 uint8 patch cached for stage 2."""
     side = fine_window(crop, angle, gray.width)
@@ -161,8 +174,14 @@ def laplacian_variance(gray: np.ndarray) -> float:
     return float(laplacian.var())
 
 
-def _seam_share_across_columns(gray: np.ndarray, jump: float) -> float:
-    """Largest share of rows with a sharp 1-2 px luminance step of one sign at a single column."""
+def _seam_share_across_columns(
+    gray: np.ndarray, jump: float, valid: np.ndarray | None = None, min_length: int = 0
+) -> float:
+    """Largest share of a column's pixels with a sharp 1-2 px step of one sign at that column.
+
+    ``valid`` marks real pixels when the columns are sheared diagonals (so they have different
+    lengths); columns shorter than ``min_length`` are ignored.
+    """
     width = gray.shape[1]
     if width < 12:
         return 0.0
@@ -171,13 +190,36 @@ def _seam_share_across_columns(gray: np.ndarray, jump: float) -> float:
     right = np.abs(gray[:, 6:width] - gray[:, 4 : width - 2])
     magnitude = np.abs(step)
     sharp = (magnitude >= jump) & (left <= 0.4 * magnitude) & (right <= 0.4 * magnitude)
-    return float(max((sharp & (step > 0)).mean(axis=0).max(), (sharp & (step < 0)).mean(axis=0).max()))
+    if valid is None:
+        length = np.full(width - 6, gray.shape[0])
+    else:
+        sharp &= valid[:, 0 : width - 6] & valid[:, 2 : width - 4] & valid[:, 4 : width - 2] & valid[:, 6:width]
+        length = valid[:, 3 : width - 3].sum(axis=0)
+    long_enough = length >= max(min_length, 1)
+    share = np.maximum((sharp & (step > 0)).sum(axis=0), (sharp & (step < 0)).sum(axis=0)) / np.maximum(length, 1)
+    return float(np.max(np.where(long_enough, share, 0.0), initial=0.0))
+
+
+def _shear(gray: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """Shear rows so each 45-degree diagonal (x - y = const) becomes one column."""
+    height, width = gray.shape
+    columns = np.arange(-(height - 1), width)[None, :] + np.arange(height)[:, None]
+    valid = (columns >= 0) & (columns < width)
+    return gray[np.arange(height)[:, None], np.clip(columns, 0, width - 1)], valid
 
 
 def seam_span(gray: np.ndarray, jump: float = SEAM_JUMP) -> float:
-    """How much of a row/column the strongest straight seam covers (0..1), either direction."""
+    """How much of a line the strongest straight seam covers (0..1).
+
+    Checks columns, rows, and both 45-degree diagonal directions. A diagonal counts only if
+    it is at least half the tile side long, so corner stubs cannot register as seams.
+    """
     gray = np.asarray(gray, dtype=np.float32)
-    return max(_seam_share_across_columns(gray, jump), _seam_share_across_columns(gray.T, jump))
+    best = max(_seam_share_across_columns(gray, jump), _seam_share_across_columns(gray.T, jump))
+    for oriented in (gray, gray[:, ::-1]):
+        sheared, valid = _shear(oriented)
+        best = max(best, _seam_share_across_columns(sheared, jump, valid, min_length=min(gray.shape) // 2))
+    return best
 
 
 def has_mosaic_seam(gray: np.ndarray, jump: float = SEAM_JUMP, span: float = SEAM_SPAN) -> bool:
@@ -436,10 +478,16 @@ def _fine_patches_for_tile(args: tuple[bytes, tuple[int, ...]]) -> tuple[np.ndar
     valid = np.zeros((len(crops), len(FINE_ANGLES)), dtype=np.bool_)
     with Image.open(io.BytesIO(data)) as image:
         gray = image.convert("L")
+    pixels = np.asarray(gray, dtype=np.float32)
+    seams: dict[tuple[int, int, int], float] = {}  # windows that share a tile-frame square share a seam reading
     for row, crop in enumerate(crops):
         for slot, angle in enumerate(FINE_ANGLES):
             patches[row, slot] = fine_extended_patch(gray, crop, angle)
-            valid[row, slot] = True
+            cx, cy = fine_center(crop, angle, gray.width)
+            key = (round(cx), round(cy), fine_window(crop, angle, gray.width))
+            if key not in seams:
+                seams[key] = fine_window_seam_span(pixels, crop, angle)
+            valid[row, slot] = seams[key] < SEAM_SPAN  # a seam-crossed window would show a straight stitch line
     return patches, valid
 
 

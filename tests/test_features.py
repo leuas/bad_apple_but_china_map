@@ -28,6 +28,7 @@ from badapple_china.features import (
     fine_center,
     fine_image,
     fine_window,
+    fine_window_seam_span,
     has_mosaic_seam,
     seam_span,
     has_void_strip,
@@ -304,3 +305,28 @@ def test_clipped_fraction_thresholds():
     )
     assert artifact_flags(table)["clipped"].tolist() == [False, True, False, True]
     assert artifact_flags(table)["seam"].tolist() == [False, True, False, True]
+
+
+def test_mosaic_seam_detector_catches_diagonal_seams():
+    rng = np.random.default_rng(5)
+    noise = rng.normal(0, 3, size=(160, 160))
+    yy, xx = np.mgrid[:160, :160]
+    down = noise + np.where(xx - yy < 20, 60.0, 120.0)  # a 45 degree seam
+    up = noise + np.where(xx + yy < 150, 60.0, 120.0)  # a 135 degree seam
+    assert has_mosaic_seam(down) and has_mosaic_seam(up)
+    assert seam_span(down) > 0.9
+    corner = noise + 90.0 + np.where((xx - yy >= 20) & (yy < 56) & (xx < 90), 60.0, 0.0)  # a 35% diagonal run
+    assert not has_mosaic_seam(corner)
+    stub = noise + np.where(xx + yy < 30, 60.0, 120.0)  # a short corner diagonal is not a stitch line
+    assert not has_mosaic_seam(stub)
+    assert not has_mosaic_seam(noise + np.where(xx < 70 + 25 * np.sin(yy / 15.0), 60.0, 120.0))  # coastline
+    assert not has_mosaic_seam(noise + (xx + yy) * 0.4)  # a gradual ramp
+
+
+def test_stage2_windows_are_checked_for_seams_before_rotation():
+    rng = np.random.default_rng(6)
+    tile = rng.normal(0, 3, size=(256, 256)) + np.where(np.arange(256)[None, :] < 120, 60.0, 130.0)
+    clean = rng.normal(100, 3, size=(256, 256))
+    for angle in FINE_ANGLES:  # a vertical seam crosses every window, however it is rotated
+        assert fine_window_seam_span(tile.astype(np.float32), 5, angle) >= 0.45
+        assert fine_window_seam_span(clean.astype(np.float32), 5, angle) < 0.45

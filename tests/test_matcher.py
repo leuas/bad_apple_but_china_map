@@ -284,3 +284,38 @@ def test_hardest_edge_cell_picks_first(tmp_path):
     noisy[1] = np.clip(noisy[1] * 0.8 + 0.1 + 0.05, 0, 1)  # cell 1 is closest to tile 1 (softer)
     result = TemporalMatcher(index).match(queries, 0, noisy)
     assert len(set(index.physical_indices[result.indices[:2]].tolist())) == 2
+
+
+def binary_pair(tmp_path, augment_d4=False):
+    """Tile 0: soft grey levels but the exact silhouette. Tile 1: lower L2, four mismatched pixels."""
+    soft = split_views(0.08, 0.92)  # binary-perfect, L2 ~1.6
+    near = split_views(0.0, 1.0).reshape(16, 16).copy()
+    near[:2, :2] = 130  # four bright pixels on the dark side: Hamming 4, L2 ~1.0
+    views = np.stack([soft, near.reshape(256), split_views(0.5, 0.5)])
+    index = write_index(tmp_path / "bin.npz", views, np.full(3, EDGE, dtype=np.uint8), augment_d4=augment_d4)
+    query = np.zeros((1, 16, 16), dtype=np.float32)
+    query[:, :, 8:] = 1.0
+    return index, query.reshape(1, 256)
+
+
+def test_hamming_search_finds_the_exact_silhouette(tmp_path):
+    index, query = binary_pair(tmp_path)
+    ids = index.search_edge_binary(query, 3)[0]
+    assert [int(index.tile_ids[i]) for i in ids[:2]] == [0, 1]  # Hamming 0, then 4
+    assert index.edge_binary_index.ntotal == index.edge_count
+
+
+def test_hamming_search_covers_every_d4_orientation(tmp_path):
+    index, query = binary_pair(tmp_path, augment_d4=True)
+    transposed = query.reshape(16, 16).T.reshape(1, 256)  # a silhouette split top/bottom
+    best = int(index.search_edge_binary(transposed, 1)[0][0])
+    assert int(index.tile_ids[best]) == 0 and index.transforms[best] != 0
+
+
+def test_edge_shortlist_unions_l2_and_hamming_candidates(tmp_path):
+    index, query = binary_pair(tmp_path)
+    l2_only = TemporalMatcher(index, edge_candidates=1, binary_candidates=0).edge_shortlist(query)[0]
+    assert [int(index.tile_ids[i]) for i in l2_only] == [1]  # L2 alone misses the exact silhouette
+    union = TemporalMatcher(index, edge_candidates=1, binary_candidates=2).edge_shortlist(query)[0]
+    assert {int(index.tile_ids[i]) for i in union} == {0, 1}
+    assert len(set(union.tolist())) == len(union)  # duplicates are merged
