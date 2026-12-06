@@ -16,5 +16,5 @@ def test_render_uses_exact_edge_match_without_cooldown():
 
 def test_index_solid_caps_and_edge_candidates_default():
     args = make_parser().parse_args(["index"])
-    assert (args.dark_views, args.bright_views) == (1500, 800)
-    assert make_parser().parse_args(["render", "--source-video", "s.mp4"]).edge_candidates == 32
+    assert (args.dark_views, args.bright_views) == (1500, 2500)
+    assert make_parser().parse_args(["render", "--source-video", "s.mp4"]).edge_candidates == 64

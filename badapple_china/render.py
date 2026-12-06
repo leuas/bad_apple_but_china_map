@@ -12,7 +12,7 @@ import numpy as np
 from PIL import Image, ImageDraw, ImageFont, ImageOps
 from pyproj import Transformer
 
-from .features import crop_box
+from .features import TARGET_HIGH, TARGET_LOW, crop_box, fine_image
 from .geo import haversine_km
 from .matcher import FeatureIndex, TemporalMatcher
 
@@ -44,12 +44,22 @@ class TileCache:
         self.data_dir = data_dir
         self.size = size
         self.db = sqlite3.connect(data_dir / "catalog.sqlite3")
-        self.cache: OrderedDict[tuple[str, int, int], Image.Image] = OrderedDict()
+        self.cache: OrderedDict[tuple, Image.Image] = OrderedDict()
 
     def get(
-        self, relative: str, transform: int = 0, tile_id: int | None = None, crop: int = 0
+        self,
+        relative: str,
+        transform: int = 0,
+        tile_id: int | None = None,
+        crop: int = 0,
+        angle: float | None = None,
     ) -> Image.Image:
-        key = (relative, transform, crop)
+        """Raw tile pixels: crop (or rotated inscribed window) -> resize -> D4 transpose only.
+
+        ``angle`` selects the stage-2 geometry (rotation about the view centre, inscribed
+        window); ``None`` is the plain crop. No brightness, contrast, or colour math is applied.
+        """
+        key = (relative, transform, crop, angle)
         if key in self.cache:
             image = self.cache.pop(key)
             self.cache[key] = image
@@ -66,9 +76,10 @@ class TileCache:
             raise FileNotFoundError(path)
         with source_context as source:
             rgb = source.convert("RGB")
-            if crop:
-                rgb = rgb.crop(crop_box(crop, rgb.width))
-            image = rgb.resize((256, 256), Image.Resampling.LANCZOS)
+            window = fine_image(rgb, crop, angle) if angle is not None else None
+            if window is None:
+                window = rgb.crop(crop_box(crop, rgb.width)) if crop else rgb
+            image = window.resize((256, 256), Image.Resampling.LANCZOS)
         if transform >= 4:
             image = image.transpose(Image.Transpose.FLIP_LEFT_RIGHT)
         turns = transform % 4
@@ -156,13 +167,18 @@ def _fit(image: Image.Image, size: tuple[int, int], fill: tuple[int, int, int] =
     return result
 
 
-def _queries(frame: Image.Image, contrast: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
-    gray = ImageOps.grayscale(frame).resize((64, 64), Image.Resampling.LANCZOS)
-    pixels = np.asarray(gray, dtype=np.float32)
-    low, high = map(float, contrast)
-    normalized = np.clip((pixels - low) / (high - low), 0.0, 1.0)
-    blocks = normalized.reshape(4, 16, 4, 16).transpose(0, 2, 1, 3)
-    return blocks.reshape(16, 256).astype(np.float32), normalized
+def _target(gray: Image.Image, size: int) -> np.ndarray:
+    """Black/white silhouette mapped to the realistic Earth range, normalized by 255."""
+    pixels = np.asarray(gray.resize((size, size), Image.Resampling.LANCZOS), dtype=np.float32) / 255.0
+    return (TARGET_LOW + np.clip(pixels, 0.0, 1.0) * (TARGET_HIGH - TARGET_LOW)) / 255.0
+
+
+def _queries(frame: Image.Image) -> tuple[np.ndarray, np.ndarray]:
+    """Per-cell targets: 16x16 for FAISS retrieval and 32x32 for stage-2 scoring."""
+    gray = ImageOps.grayscale(frame)
+    coarse = _target(gray, 64).reshape(4, 16, 4, 16).transpose(0, 2, 1, 3).reshape(16, 256)
+    fine = _target(gray, 128).reshape(4, 32, 4, 32).transpose(0, 2, 1, 3).reshape(16, 1024)
+    return coarse.astype(np.float32), fine.astype(np.float32)
 
 
 def cell_metrics(result, threshold: float) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
@@ -205,7 +221,7 @@ def render_clip(
     end_frame: int = 1050,
     solid_top_k: int = 40,
     edge_top_k: int = 1,
-    edge_candidates: int = 32,
+    edge_candidates: int = 64,
     edge_std_threshold: float = 0.1,
     edge_cooldown_scale: float = 0.0,
     cooldown_frames: float = 45.0,
@@ -224,6 +240,7 @@ def render_clip(
         solid_top_k=solid_top_k,
         edge_top_k=edge_top_k,
         edge_candidates=edge_candidates,
+        target_range=(TARGET_LOW, TARGET_HIGH),
         edge_std_threshold=edge_std_threshold,
         edge_cooldown_scale=edge_cooldown_scale,
         cooldown_frames=cooldown_frames,
@@ -272,9 +289,9 @@ def render_clip(
             if len(data) != 640 * 480 * 3:
                 raise RuntimeError(f"source ended after {offset} of {frame_count} requested frames")
             original = Image.fromarray(np.frombuffer(data, dtype=np.uint8).reshape(480, 640, 3))
-            queries, _ = _queries(original, index.contrast)
+            queries, fine_targets = _queries(original)
             absolute_frame = start_frame + offset
-            result = matcher.match(queries, absolute_frame)
+            result = matcher.match(queries, absolute_frame, fine_targets)
             selected = result.indices
             binary, raw_mae, cell_types = cell_metrics(result, threshold)
             match_percent = 100.0 * float(binary.mean())
@@ -295,6 +312,7 @@ def render_clip(
                         int(index.transforms[tile_index]),
                         int(index.tile_ids[tile_index]),
                         int(index.crops[tile_index]),
+                        float(result.angles[cell]) if result.fine[cell] else None,
                     ),
                     (28 + col * 256, 28 + row * 256),
                 )
@@ -343,8 +361,8 @@ def render_clip(
                 draw.text((stat_x, y + 23), value, font=value_font, fill=WHITE if stat_number else ORANGE)
             draw.text((1100, 731), "LIVE MATCH PARAMETERS", font=label_font, fill=MUTED)
             parameter_lines = (
-                f"SOLID TOP-{solid_top_k} • EDGE EXACT-L2 TOP-1 / {edge_candidates}",
-                f"RAW 0–255 • BINARY T={threshold:.0f} • NO COLOR GRADE",
+                f"SOLID TOP-{solid_top_k} • EDGE TOP-{edge_candidates} + ROTATE ±30°",
+                f"RAW TILES • TARGET {TARGET_LOW:.0f}–{TARGET_HIGH:.0f} • T={threshold:.0f}",
                 "ESRI IMAGERY • AWS TERRARIUM",
                 f"COOLDOWN {cooldown_frames:.0f}f • HOLD {max_hold}f • IVF-SQ8 • D4",
             )

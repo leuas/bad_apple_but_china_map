@@ -9,7 +9,8 @@ from PIL import Image
 from badapple_china.catalog import connect
 from badapple_china.features import build_features
 from badapple_china.matcher import MatchResult
-from badapple_china.render import cell_metrics, render_clip
+from badapple_china.features import TARGET_HIGH, TARGET_LOW, fine_image
+from badapple_china.render import TileCache, _queries, cell_metrics, render_clip
 
 pytestmark = pytest.mark.skipif(shutil.which("ffmpeg") is None, reason="ffmpeg is required")
 
@@ -19,12 +20,12 @@ def test_render_clip_smoke(tmp_path):
     tiles = data_dir / "tiles"
     tiles.mkdir(parents=True)
     noise = np.random.default_rng(0).integers(-12, 13, size=(256, 256))
-    split = np.full((256, 256), 200, dtype=np.uint8)
-    split[:, :128] = 40
+    yy, xx = np.mgrid[0:256, 0:256]
+    wavy = np.where(xx < 128 + 18 * np.sin(yy / 17.0), 40, 200)  # curved, so it is not a seam
     images = {
         "dark.png": np.clip(40 + noise, 0, 255),
         "bright.png": np.clip(205 + noise, 0, 255),
-        "edge.png": np.clip(split.astype(int) + noise, 0, 255),
+        "edge.png": np.clip(wavy + noise, 0, 255),
     }
     db = connect(data_dir / "catalog.sqlite3")
     for number, (name, pixels) in enumerate(images.items(), 1):
@@ -81,7 +82,8 @@ def test_cell_metrics_use_one_fixed_threshold():
     edge = np.zeros(16, dtype=bool)
     edge[15] = True
     result = MatchResult(
-        np.zeros(16, dtype=np.int64), 0.0, target.reshape(4, 4, 16, 16), matched.reshape(4, 4, 16, 16), edge
+        np.zeros(16, dtype=np.int64), 0.0, target.reshape(4, 4, 16, 16), matched.reshape(4, 4, 16, 16), edge,
+        np.zeros(16, dtype=np.float32), np.zeros(16, dtype=np.bool_),
     )
     binary, raw_mae, types = cell_metrics(result, 128.0)
     assert np.isclose(binary[0], 0.75)
@@ -90,3 +92,36 @@ def test_cell_metrics_use_one_fixed_threshold():
     assert np.isclose(raw_mae[8], 0.6 * 255.0)
     assert types[0] == 0 and types[8] == 1 and types[15] == 2
     assert binary[3] == 1.0 and raw_mae[3] == 0.0
+
+
+def test_tiles_are_displayed_as_raw_pixels(tmp_path):
+    """Only crop/resize/rotate/transpose: pixel-for-pixel the decoded JPEG, never a colour grade."""
+    rng = np.random.default_rng(7)
+    pixels = rng.integers(0, 256, size=(256, 256, 3), dtype=np.uint8)
+    path = tmp_path / "tiles" / "raw.jpg"
+    path.parent.mkdir()
+    Image.fromarray(pixels).save(path, quality=90)
+    connect(tmp_path / "catalog.sqlite3").close()
+    decoded = Image.open(path).convert("RGB")
+    reference = np.asarray(decoded)
+    cache = TileCache(tmp_path)
+    assert np.array_equal(np.asarray(cache.get("tiles/raw.jpg")), reference)  # identity is exact
+    for transform in range(8):  # the D4 variants are pure permutations of the same pixels
+        shown = np.asarray(cache.get("tiles/raw.jpg", transform)).reshape(-1, 3)
+        assert np.array_equal(np.sort(shown, axis=0), np.sort(reference.reshape(-1, 3), axis=0))
+    cropped = cache.get("tiles/raw.jpg", 0, crop=5)
+    expected = decoded.crop((48, 48, 208, 208)).resize((256, 256), Image.Resampling.LANCZOS)
+    assert np.array_equal(np.asarray(cropped), np.asarray(expected))
+    rotated = cache.get("tiles/raw.jpg", 0, crop=0, angle=15.0)
+    window = fine_image(decoded, 0, 15.0).resize((256, 256), Image.Resampling.LANCZOS)
+    assert np.array_equal(np.asarray(rotated), np.asarray(window))
+
+
+def test_targets_map_silhouette_to_realistic_luminance():
+    black = Image.new("RGB", (640, 480), (0, 0, 0))
+    white = Image.new("RGB", (640, 480), (255, 255, 255))
+    coarse, fine = _queries(black)
+    assert coarse.shape == (16, 256) and fine.shape == (16, 1024)
+    assert np.allclose(coarse, TARGET_LOW / 255.0) and np.allclose(fine, TARGET_LOW / 255.0)
+    coarse, fine = _queries(white)
+    assert np.allclose(coarse, TARGET_HIGH / 255.0, atol=1e-4)

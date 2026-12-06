@@ -3,7 +3,7 @@ from pathlib import Path
 import numpy as np
 
 from badapple_china import matcher
-from badapple_china.features import DARK, EDGE, LUMINANCE_HIGH, LUMINANCE_LOW, write_feature_bundle
+from badapple_china.features import DARK, EDGE, FINE_ANGLES, LUMINANCE_HIGH, LUMINANCE_LOW, write_feature_bundle
 from badapple_china.matcher import FeatureIndex, TemporalMatcher
 
 
@@ -17,7 +17,14 @@ def split_views(left: float, right: float) -> np.ndarray:
     return view.reshape(256)
 
 
-def write_index(path: Path, views: np.ndarray, kinds: np.ndarray, augment_d4: bool = True) -> FeatureIndex:
+def write_index(
+    path: Path,
+    views: np.ndarray,
+    kinds: np.ndarray,
+    augment_d4: bool = True,
+    fine_patches: np.ndarray | None = None,
+    fine_valid: np.ndarray | None = None,
+) -> FeatureIndex:
     count = len(views)
     write_feature_bundle(
         path,
@@ -35,6 +42,8 @@ def write_index(path: Path, views: np.ndarray, kinds: np.ndarray, augment_d4: bo
         },
         count,
         augment_d4,
+        fine_patches=fine_patches,
+        fine_valid=fine_valid,
     )
     return FeatureIndex(path)
 
@@ -128,3 +137,84 @@ def test_faiss_solid_search_returns_nearest(tmp_path):
     distances, indices = index.search_solid(np.full((1, 256), 0.51, dtype=np.float32), 3)
     assert distances.shape == indices.shape == (1, 3)
     assert int(indices[0, 0]) in {15, 16}
+
+
+def fine_bundle(tmp_path, patch_sets, zero_only=False, name="fine.npz"):
+    """Edge-only index whose stage-2 patches are given directly: (n, angles, 32, 32) uint8."""
+    patch_sets = np.asarray(patch_sets, dtype=np.uint8)
+    count = len(patch_sets)
+    views = np.stack([split_views(0.0, 1.0)] * count)
+    valid = np.ones((count, len(FINE_ANGLES)), dtype=bool)
+    if zero_only:
+        valid[:] = False
+        valid[:, FINE_ANGLES.index(0.0)] = True
+    return write_index(
+        tmp_path / name, views, np.full(count, EDGE, dtype=np.uint8), augment_d4=False,
+        fine_patches=patch_sets, fine_valid=valid,
+    )
+
+
+def split_target32() -> np.ndarray:
+    target = np.zeros((32, 32), dtype=np.float32)
+    target[:, 16:] = 1.0
+    return target
+
+
+def fine_queries(target32: np.ndarray):
+    coarse = target32.reshape(16, 2, 16, 2).mean(axis=(1, 3)).reshape(1, 256)
+    return np.repeat(coarse, 16, axis=0), np.repeat(target32.reshape(1, 1024), 16, axis=0)
+
+
+def test_stage2_picks_the_best_fine_rotation(tmp_path):
+    exact = (split_target32() * 255).astype(np.uint8)
+    wrong = (255 - exact).astype(np.uint8)
+    patches = np.stack([wrong] * len(FINE_ANGLES))
+    patches[FINE_ANGLES.index(15.0)] = exact  # only the +15 degree window matches the silhouette
+    index = fine_bundle(tmp_path, [patches])
+    queries, fine_targets = fine_queries(split_target32())
+    result = TemporalMatcher(index).match(queries, 0, fine_targets)
+    assert result.edge_cells.all() and result.fine.all()
+    assert np.all(result.angles == 15.0)
+    assert result.mean_absolute_error < 1e-6  # matched luminance is the displayed stage-2 window
+
+
+def test_stage2_respects_invalid_rotations(tmp_path):
+    exact = (split_target32() * 255).astype(np.uint8)
+    patches = np.stack([exact] * len(FINE_ANGLES))
+    index = fine_bundle(tmp_path, [patches], zero_only=True)
+    queries, fine_targets = fine_queries(split_target32())
+    result = TemporalMatcher(index).match(queries, 0, fine_targets)
+    assert np.all(result.angles == 0.0)  # slots that would need black corners are never scored
+
+
+def test_stage2_hybrid_loss_weighs_binary_mismatch(tmp_path):
+    soft = np.zeros((32, 32), dtype=np.uint8)
+    soft[:, :16], soft[:, 16:] = 26, 230  # perfect silhouette, soft levels: MSE ~0.0104, 0 mismatches
+    crisp = (split_target32() * 255).astype(np.uint8)
+    crisp.reshape(-1)[:41] = 122  # 41 px just across T=120: MSE ~0.0092, 4% mismatches
+    patches = np.zeros((2, len(FINE_ANGLES), 32, 32), dtype=np.uint8)
+    patches[0], patches[1] = soft, crisp
+    index = fine_bundle(tmp_path, patches, zero_only=True)
+    queries, fine_targets = fine_queries(split_target32())
+    hybrid = TemporalMatcher(index).match(queries, 0, fine_targets)
+    assert np.all(index.tile_ids[hybrid.indices] == 0)  # the binary term flips the choice
+    mse_only = TemporalMatcher(index, hybrid_binary_weight=0.0).match(queries, 0, fine_targets)
+    assert np.all(index.tile_ids[mse_only.indices] == 1)
+
+
+def test_target_range_keeps_white_cells_solid(tmp_path):
+    solids = np.stack([np.full(256, 60, dtype=np.uint8), np.full(256, 200, dtype=np.uint8)])
+    edge = split_views(0.0, 1.0)[None]
+    views = np.concatenate([solids, edge])
+    kinds = np.asarray([DARK, DARK, EDGE], dtype=np.uint8)
+    index = write_index(tmp_path / "range.npz", views, kinds, augment_d4=False)
+    white = np.full((16, 256), 205.0 / 255.0, dtype=np.float32)  # silhouette white mapped to 205
+    black = np.full((16, 256), 35.0 / 255.0, dtype=np.float32)
+    plain = TemporalMatcher(index)
+    assert plain._is_edge_cell(white).all()  # without the range, 0.8 looks like a mid-tone edge
+    mapped = TemporalMatcher(index, target_range=(35.0, 205.0))
+    assert not mapped._is_edge_cell(white).any()
+    assert not mapped._is_edge_cell(black).any()
+    half = white.copy()
+    half[:, :128] = black[:, :128]
+    assert mapped._is_edge_cell(half).all()

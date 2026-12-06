@@ -73,7 +73,8 @@ def make_parser() -> argparse.ArgumentParser:
         help="index all eight rotations/reflections (default: enabled)",
     )
     index.add_argument("--dark-views", type=int, default=1500, help="darkest solid views to keep")
-    index.add_argument("--bright-views", type=int, default=800, help="maximum neutral-white solid views")
+    index.add_argument("--bright-views", type=int, default=2500, help="maximum neutral-white solid views")
+    index.add_argument("--no-view-cache", action="store_true", help="re-extract tile views instead of using data/views_cache.npz")
 
     diagnostics = sub.add_parser("diagnose-index", help="count the candidate view pool by class")
     diagnostics.add_argument("--data-dir", type=Path, default=Path("data"))
@@ -92,7 +93,7 @@ def make_parser() -> argparse.ArgumentParser:
     render.add_argument("--end-frame", type=int, default=1050, help="exclusive end frame")
     render.add_argument("--solid-top-k", type=int, default=40)
     render.add_argument("--edge-top-k", type=int, default=1)
-    render.add_argument("--edge-candidates", type=int, default=32, help="FAISS Top-N before binary re-rank")
+    render.add_argument("--edge-candidates", type=int, default=64, help="FAISS Top-N scored by stage 2")
     render.add_argument("--edge-std-threshold", type=float, default=0.1)
     render.add_argument("--edge-cooldown-scale", type=float, default=0.0)
     render.add_argument("--cooldown-frames", type=float, default=45.0)
@@ -117,10 +118,10 @@ def make_parser() -> argparse.ArgumentParser:
         help="index all eight rotations/reflections (default: enabled)",
     )
     prototype.add_argument("--dark-views", type=int, default=1500)
-    prototype.add_argument("--bright-views", type=int, default=800)
+    prototype.add_argument("--bright-views", type=int, default=2500)
     prototype.add_argument("--solid-top-k", type=int, default=40)
     prototype.add_argument("--edge-top-k", type=int, default=1)
-    prototype.add_argument("--edge-candidates", type=int, default=32)
+    prototype.add_argument("--edge-candidates", type=int, default=64)
     prototype.add_argument("--edge-std-threshold", type=float, default=0.1)
     prototype.add_argument("--edge-cooldown-scale", type=float, default=0.0)
     prototype.add_argument("--cooldown-frames", type=float, default=45.0)
@@ -138,7 +139,9 @@ def main() -> None:
         download_geojson(args.geojson)
         asyncio.run(build_catalog(args.data_dir, args.geojson, args.limit, args.seed, args.concurrency, args.rate))
     elif args.command == "index":
-        build_features(args.data_dir, args.output, args.augment_d4, args.dark_views, args.bright_views)
+        build_features(
+            args.data_dir, args.output, args.augment_d4, args.dark_views, args.bright_views, not args.no_view_cache
+        )
     elif args.command == "diagnose-index":
         diagnose_catalog(args.data_dir)
     elif args.command == "download-video":

@@ -25,3 +25,6 @@ output/*
 !output/prototype_raw_900_1050.mp4
 !output/samples_raw/
 !output/samples_raw/*.png
+!output/prototype_authentic_900_1050.mp4
+!output/samples_authentic/
+!output/samples_authentic/*.png

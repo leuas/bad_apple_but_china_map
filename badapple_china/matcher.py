@@ -5,12 +5,23 @@ from pathlib import Path
 
 import numpy as np
 
-from .features import EDGE, LUMINANCE_HIGH, LUMINANCE_LOW, SCHEMA_VERSION, d4_variants
+from .features import (
+    BINARY_THRESHOLD,
+    EDGE,
+    FINE_ANGLES,
+    FINE_PATCH,
+    LUMINANCE_HIGH,
+    LUMINANCE_LOW,
+    SCHEMA_VERSION,
+    apply_d4,
+    d4_variants,
+)
 
 IVF_LISTS = 1024
-IVF_NPROBE = 48
+IVF_NPROBE = 96
 IVF_MIN_DESCRIPTORS = 100_000
-EDGE_CANDIDATES = 32
+EDGE_CANDIDATES = 64
+HYBRID_BINARY_WEIGHT = 0.08
 MAX_SOLID_SEARCH_K = 4096
 MIDTONE_RANGE = (0.15, 0.85)
 
@@ -22,6 +33,8 @@ class MatchResult:
     target: np.ndarray
     matched: np.ndarray
     edge_cells: np.ndarray
+    angles: np.ndarray
+    fine: np.ndarray
 
 
 class Mapped:
@@ -78,6 +91,10 @@ class FeatureIndex:
             ]
         )
         self.binary_threshold = float(bundle["binary_threshold"][0])
+        self.fine_patches = bundle["fine_patches"] if "fine_patches" in bundle else None
+        self.fine_valid = bundle["fine_valid"] if "fine_valid" in bundle else None
+        self.fine_row_of_base = np.full(len(kinds), -1, dtype=np.int32)
+        self.fine_row_of_base[edge_base] = np.arange(len(edge_base), dtype=np.int32)
         self.tile_ids = Mapped(bundle["tile_ids"], self.base_of)
         self.paths = Mapped(bundle["paths"], self.base_of)
         self.lons = Mapped(bundle["lons"], self.base_of)
@@ -169,6 +186,8 @@ class TemporalMatcher:
         temperature: float = 0.0015,
         seed: int = 2025,
         edge_candidates: int = EDGE_CANDIDATES,
+        target_range: tuple[float, float] = (LUMINANCE_LOW, LUMINANCE_HIGH),
+        hybrid_binary_weight: float = HYBRID_BINARY_WEIGHT,
     ):
         if solid_top_k < 1 or edge_top_k < 1:
             raise ValueError("solid_top_k and edge_top_k must be at least 1")
@@ -182,6 +201,8 @@ class TemporalMatcher:
         self.solid_top_k = solid_top_k
         self.edge_top_k = edge_top_k
         self.edge_candidates = edge_candidates
+        self.target_range = target_range
+        self.hybrid_binary_weight = hybrid_binary_weight
         self.edge_std_threshold = edge_std_threshold
         self.edge_cooldown_scale = edge_cooldown_scale
         self.cooldown_frames = cooldown_frames
@@ -197,9 +218,13 @@ class TemporalMatcher:
         self.hold = np.zeros(16, dtype=np.int32)
 
     def _is_edge_cell(self, queries: np.ndarray) -> np.ndarray:
-        means = queries.mean(axis=1)
+        # Classify in silhouette space so the realistic-luminance target mapping
+        # (e.g. 35..205) cannot turn a white cell into a "mid-tone" edge.
+        low, high = self.target_range
+        silhouette = (queries * 255.0 - low) / (high - low)
+        means = silhouette.mean(axis=1)
         midtone = (means > MIDTONE_RANGE[0]) & (means < MIDTONE_RANGE[1])
-        edge = (np.std(queries, axis=1) >= self.edge_std_threshold) | midtone
+        edge = (np.std(silhouette, axis=1) >= self.edge_std_threshold) | midtone
         if self.index.solid_count == 0:
             edge[:] = True
         if self.index.edge_count == 0:
@@ -214,7 +239,30 @@ class TemporalMatcher:
         order = np.argsort(l2, kind="stable")
         return valid[order], l2[order]
 
-    def match(self, queries: np.ndarray, frame_number: int) -> MatchResult:
+    def _stage2(self, target32: np.ndarray, candidates: np.ndarray) -> tuple[int, float, np.ndarray]:
+        """Best (candidate, fine rotation) by MSE + weighted binary mismatch at 32x32.
+
+        ``target32`` is the cell target in [0, 1]. Returns the descriptor id, the rotation
+        in degrees, and the winning raw patch (32x32 uint8 after the D4 transform).
+        """
+        valid = candidates[candidates >= 0]
+        rows = self.index.fine_row_of_base[self.index.base_of[valid]]
+        patches = self.index.fine_patches[rows]  # (n, angles, 32, 32)
+        slots = self.index.fine_valid[rows]
+        transforms = self.index.transforms[valid]
+        for transform in range(1, 8):
+            chosen = transforms == transform
+            if chosen.any():
+                patches[chosen] = apply_d4(patches[chosen], transform)
+        target = target32.reshape(FINE_PATCH, FINE_PATCH)
+        mse = np.mean((patches.astype(np.float32) / 255.0 - target) ** 2, axis=(2, 3))
+        threshold = BINARY_THRESHOLD
+        mismatch = np.mean((patches >= threshold) != (target * 255.0 >= threshold), axis=(2, 3))
+        loss = np.where(slots, mse + self.hybrid_binary_weight * mismatch, np.inf)
+        candidate, slot = np.unravel_index(int(np.argmin(loss)), loss.shape)
+        return int(valid[candidate]), float(FINE_ANGLES[slot]), patches[candidate, slot]
+
+    def match(self, queries: np.ndarray, frame_number: int, fine_targets: np.ndarray | None = None) -> MatchResult:
         if queries.shape != (16, 256):
             raise ValueError(f"expected (16, 256) queries, got {queries.shape}")
         edge_cells = self._is_edge_cell(queries)
@@ -225,9 +273,16 @@ class TemporalMatcher:
             distances, candidates = self.index.search_solid(queries[solid_cells], search_k)
             for offset, cell in enumerate(solid_cells):
                 found[int(cell)] = (distances[offset], candidates[offset])
+        use_fine = fine_targets is not None and self.index.fine_patches is not None
+        fine_choice: dict[int, tuple[float, np.ndarray]] = {}
         for cell in np.flatnonzero(edge_cells):
             _, candidates = self.index.search_edge(queries[cell : cell + 1], self.edge_candidates)
-            found[int(cell)] = self._rerank_edge(queries[cell], candidates[0])
+            if use_fine:
+                best, angle, patch = self._stage2(fine_targets[cell], candidates[0])
+                found[int(cell)] = (np.asarray([best]), np.zeros(1, dtype=np.float32))
+                fine_choice[int(cell)] = (angle, patch)
+            else:
+                found[int(cell)] = self._rerank_edge(queries[cell], candidates[0])
         selected = np.empty(16, dtype=np.int64)
         used_this_frame: set[int] = set()
         for cell in range(16):
@@ -306,6 +361,18 @@ class TemporalMatcher:
             picked_physical = int(self.index.physical_indices[picked])
             self.last_used[picked_physical] = frame_number
             used_this_frame.add(picked_physical)
-        matched = self.index.features_of(selected).reshape(4, 4, 16, 16)
+        matched_cells = self.index.features_of(selected)
+        angles = np.zeros(16, dtype=np.float32)
+        fine = np.zeros(16, dtype=np.bool_)
+        for cell, (angle, patch) in fine_choice.items():
+            # The displayed tile is the stage-2 window, so score its own 16x16 luminance.
+            matched_cells[cell] = (
+                patch.astype(np.float32).reshape(16, 2, 16, 2).mean(axis=(1, 3)).reshape(256) / 255.0
+            )
+            angles[cell] = angle
+            fine[cell] = True
+        matched = matched_cells.reshape(4, 4, 16, 16)
         target = queries.reshape(4, 4, 16, 16)
-        return MatchResult(selected, float(np.mean(np.abs(target - matched))), target, matched, edge_cells)
+        return MatchResult(
+            selected, float(np.mean(np.abs(target - matched))), target, matched, edge_cells, angles, fine
+        )

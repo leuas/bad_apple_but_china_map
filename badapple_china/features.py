@@ -4,6 +4,8 @@ import io
 import os
 import sqlite3
 from concurrent.futures import ProcessPoolExecutor
+from dataclasses import dataclass
+from math import cos, radians, sin
 from pathlib import Path
 
 import numpy as np
@@ -14,12 +16,33 @@ LUMINANCE_LOW = 0.0
 LUMINANCE_HIGH = 255.0
 CROP_SIZE = 160
 CROP_OFFSETS = (0, 48, 96)
-SCHEMA_VERSION = 6
+SCHEMA_VERSION = 7
 CLASS_NAMES = ("rejected", "solid_dark", "solid_bright", "edge")
 DARK, BRIGHT, EDGE = 1, 2, 3
-CHROMA_CAP = 22.0
-DEFAULT_BINARY_THRESHOLD = 128.0
+
+# Realistic-Earth target range for the black/white silhouette, and the fixed binary threshold.
+TARGET_LOW = 35.0
+TARGET_HIGH = 205.0
+BINARY_THRESHOLD = 120.0
+
+# Solid-bright pool: neutral colour with a mean away from blown-out white.
+BRIGHT_MEAN_RANGE = (170.0, 232.0)
+CHROMA_CAP = 26.0
 MIN_TEXTURE_STD = 4.0
+
+# Source-artifact filters evaluated on each view's native-resolution grayscale crop.
+CLIP_HIGH, CLIP_LOW = 248, 6
+CLIP_FRACTION = 0.15
+LAPLACIAN_MIN = 12.0
+SEAM_JUMP = 10.0
+SEAM_SPAN = 0.7
+VOID_LINE_FRACTION = 0.9  # a row/column this black or white marks a nodata strip
+
+# Stage-2 fine geometry: rotated inscribed windows scored at 32x32.
+FINE_ANGLES = (-30.0, -15.0, 0.0, 15.0, 30.0)
+FINE_CAP = 180
+FINE_MIN_SIDE = 128
+FINE_PATCH = 32
 
 
 def crop_box(crop: int, size: int = 256) -> tuple[int, int, int, int]:
@@ -32,6 +55,42 @@ def crop_box(crop: int, size: int = 256) -> tuple[int, int, int, int]:
     left, top = round(column * scale), round(row * scale)
     side = round(CROP_SIZE * scale)
     return left, top, left + side, top + side
+
+
+def fine_window(crop: int, angle: float, tile_size: int = 256) -> int | None:
+    """Side of the largest inscribed square for a view rotated by ``angle`` (None if too small).
+
+    The square is centred on the view's crop centre, capped at 180 px (the full tile for
+    crop 0), and small enough that rotating it by ``angle`` never leaves the tile, so
+    there are no black corners.
+    """
+    left, top, right, bottom = crop_box(crop, tile_size)
+    cx, cy = (left + right) / 2.0, (top + bottom) / 2.0
+    room = 2.0 * min(cx, cy, tile_size - cx, tile_size - cy)
+    theta = radians(abs(angle))
+    cap = tile_size if crop == 0 else FINE_CAP * tile_size / 256.0
+    side = int(min(room / (cos(theta) + sin(theta)), cap)) // 2 * 2
+    return side if side >= FINE_MIN_SIDE * tile_size / 256.0 else None
+
+
+def fine_image(image: Image.Image, crop: int, angle: float) -> Image.Image | None:
+    """Rotate ``image`` about the view centre and cut the inscribed window (native pixels)."""
+    side = fine_window(crop, angle, image.width)
+    if side is None:
+        return None
+    left, top, right, bottom = crop_box(crop, image.width)
+    cx, cy = (left + right) / 2.0, (top + bottom) / 2.0
+    if angle:
+        image = image.rotate(angle, resample=Image.Resampling.BICUBIC, center=(cx, cy))
+    x0, y0 = round(cx - side / 2), round(cy - side / 2)
+    return image.crop((x0, y0, x0 + side, y0 + side))
+
+
+def apply_d4(array: np.ndarray, transform: int) -> np.ndarray:
+    """D4 transform ``t`` of the trailing two axes (same convention as d4_variants)."""
+    if transform >= 4:
+        array = np.flip(array, axis=-1)
+    return np.rot90(array, transform % 4, axes=(-2, -1))
 
 
 def d4_variants(views: np.ndarray) -> np.ndarray:
@@ -56,7 +115,7 @@ def classify_views(views: np.ndarray, chunk: int = 50_000) -> tuple[np.ndarray, 
         p05, p95 = np.percentile(block, [5.0, 95.0], axis=1)
         spread = p95 - p05
         dark = (mean < 60.0) & (std < 30.0)
-        bright = (mean > 178.0) & (std < 32.0) & ~dark
+        bright = (mean >= BRIGHT_MEAN_RANGE[0]) & (mean <= BRIGHT_MEAN_RANGE[1]) & (std < 32.0) & ~dark
         edge = (spread > 65.0) & ~dark & ~bright
         code = np.zeros(len(block), dtype=np.uint8)
         code[dark], code[bright], code[edge] = DARK, BRIGHT, EDGE
@@ -71,15 +130,68 @@ def classify_tile(pixels: np.ndarray) -> str | None:
     return CLASS_NAMES[code] if code else None
 
 
+def laplacian_variance(gray: np.ndarray) -> float:
+    centre = gray[1:-1, 1:-1]
+    laplacian = gray[:-2, 1:-1] + gray[2:, 1:-1] + gray[1:-1, :-2] + gray[1:-1, 2:] - 4.0 * centre
+    return float(laplacian.var())
+
+
+def _seam_across_columns(gray: np.ndarray, jump: float, span: float) -> bool:
+    """True when a 1-2 px luminance step sits at one column for more than ``span`` of the rows."""
+    width = gray.shape[1]
+    if width < 12:
+        return False
+    step = gray[:, 4 : width - 2] - gray[:, 2 : width - 4]
+    left = np.abs(gray[:, 2 : width - 4] - gray[:, 0 : width - 6])
+    right = np.abs(gray[:, 6:width] - gray[:, 4 : width - 2])
+    median = np.median(step, axis=0)
+    magnitude = np.abs(median)
+    consistent = ((np.sign(step) == np.sign(median)) & (np.abs(step) >= 0.5 * magnitude)).mean(axis=0) > span
+    isolated = (np.median(left, axis=0) <= 0.4 * magnitude) & (np.median(right, axis=0) <= 0.4 * magnitude)
+    return bool(np.any((magnitude >= jump) & consistent & isolated))
+
+
+def has_mosaic_seam(gray: np.ndarray, jump: float = SEAM_JUMP, span: float = SEAM_SPAN) -> bool:
+    gray = np.asarray(gray, dtype=np.float32)
+    return _seam_across_columns(gray, jump, span) or _seam_across_columns(gray.T, jump, span)
+
+
+def has_void_strip(gray: np.ndarray) -> bool:
+    """True when any row or column is almost entirely pure black/white (Esri nodata border)."""
+    gray = np.asarray(gray)
+    for mask in (gray <= CLIP_LOW, gray >= 250):
+        if (mask.mean(axis=0) >= VOID_LINE_FRACTION).any() or (mask.mean(axis=1) >= VOID_LINE_FRACTION).any():
+            return True
+    return False
+
+
+@dataclass
+class ViewTable:
+    """Every candidate 16x16 view with the per-view quality measurements."""
+
+    rows: list[sqlite3.Row]
+    views: np.ndarray
+    view_rows: np.ndarray
+    crops: np.ndarray
+    chroma: np.ndarray
+    texture: np.ndarray
+    laplacian: np.ndarray
+    clip_high: np.ndarray
+    clip_low: np.ndarray
+    seam: np.ndarray
+    void: np.ndarray
+
+
 def _gray16(gray: Image.Image) -> np.ndarray:
     return np.asarray(gray.resize((16, 16), Image.Resampling.LANCZOS), dtype=np.uint8)
 
 
-def extract_tile_views(data: bytes) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray] | None:
+def extract_tile_views(data: bytes) -> dict[str, np.ndarray] | None:
     """Return the full view plus nine shifted crops for tiles with useful extremes.
 
-    Besides the 16x16 views and crop numbers, returns each view's chroma
-    (max - min of its mean R, G, B on 0..255) and native-resolution grayscale texture std.
+    Besides the 16x16 views and crop numbers this measures, per view: chroma (max - min
+    of its mean R, G, B), native grayscale texture std and Laplacian variance, the clipped
+    high/low pixel fractions, and whether a straight mosaic seam crosses the crop.
     """
     try:
         with Image.open(io.BytesIO(data)) as image:
@@ -87,33 +199,38 @@ def extract_tile_views(data: bytes) -> tuple[np.ndarray, np.ndarray, np.ndarray,
     except (OSError, ValueError):
         return None
     gray = rgb.convert("L")
-
-    def chroma(box: tuple[int, int, int, int]) -> float:
-        small = np.asarray(rgb.crop(box).resize((16, 16), Image.Resampling.BOX), dtype=np.float32)
-        channel_means = small.reshape(-1, 3).mean(axis=0)
-        return float(channel_means.max() - channel_means.min())
-
-    def texture(box: tuple[int, int, int, int]) -> float:
-        return float(np.asarray(gray.crop(box), dtype=np.float32).std())
-
-    views = [_gray16(gray)]
-    chromas = [chroma(crop_box(0, rgb.width))]
-    textures = [texture(crop_box(0, rgb.width))]
-    crops = [0]
-    p05, p95 = np.percentile(views[0], [5.0, 95.0])
+    boxes = [crop_box(0, rgb.width)]
+    first = _gray16(gray)
+    p05, p95 = np.percentile(first, [5.0, 95.0])
     if p05 < 70.0 or p95 > 165.0:
-        for crop in range(1, 10):
-            box = crop_box(crop, rgb.width)
-            views.append(_gray16(gray.crop(box)))
-            chromas.append(chroma(box))
-            textures.append(texture(box))
-            crops.append(crop)
-    return (
-        np.stack(views),
-        np.asarray(crops, dtype=np.uint8),
-        np.asarray(chromas, dtype=np.float32),
-        np.asarray(textures, dtype=np.float32),
-    )
+        boxes += [crop_box(crop, rgb.width) for crop in range(1, 10)]
+    out: dict[str, list] = {key: [] for key in ("views", "crops", "chroma", "texture", "laplacian", "clip_high", "clip_low", "seam")}
+    # A nodata strip anywhere in the tile taints every view of it: stage-2 windows and
+    # rotations read pixels beyond the 160 px crop.
+    tile_void = has_void_strip(np.asarray(gray))
+    for crop, box in enumerate(boxes):
+        view = first if crop == 0 else _gray16(gray.crop(box))
+        out["views"].append(view)
+        out["crops"].append(crop)
+        if classify_views(view.reshape(1, 256))[0][0] == 0:
+            # A view that no class would index needs no quality measurements.
+            for key in ("chroma", "texture", "laplacian", "clip_high", "clip_low"):
+                out[key].append(0.0)
+            out["seam"].append(False)
+            continue
+        native = np.asarray(gray.crop(box), dtype=np.float32)
+        small = np.asarray(rgb.crop(box).resize((16, 16), Image.Resampling.BOX), dtype=np.float32)
+        means = small.reshape(-1, 3).mean(axis=0)
+        out["chroma"].append(float(means.max() - means.min()))
+        out["texture"].append(float(native.std()))
+        out["laplacian"].append(laplacian_variance(native))
+        out["clip_high"].append(float((native >= CLIP_HIGH).mean()))
+        out["clip_low"].append(float((native <= CLIP_LOW).mean()))
+        out["seam"].append(has_mosaic_seam(native))
+    dtypes = {"views": np.uint8, "crops": np.uint8, "seam": np.bool_}
+    result = {key: np.asarray(value, dtype=dtypes.get(key, np.float32)) for key, value in out.items()}
+    result["void"] = np.full(len(boxes), tile_void, dtype=np.bool_)
+    return result
 
 
 def _tile_bytes(db: sqlite3.Connection, row: sqlite3.Row, data_dir: Path) -> bytes:
@@ -126,25 +243,63 @@ def _tile_bytes(db: sqlite3.Connection, row: sqlite3.Row, data_dir: Path) -> byt
     return bytes(blob)
 
 
-def collect_views(
-    data_dir: Path, workers: int | None = None
-) -> tuple[list[sqlite3.Row], np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
-    """Read every tile once; return rows, views, view->row, crops, chroma, and texture std."""
-    db = sqlite3.connect(data_dir / "catalog.sqlite3")
-    db.row_factory = sqlite3.Row
+def _select_rows(db: sqlite3.Connection) -> list[sqlite3.Row]:
     rows = db.execute(
         """SELECT id, image_path, lon, lat, province, elevation_m
            FROM tiles WHERE status='downloaded' AND elevation_m IS NOT NULL ORDER BY id"""
     ).fetchall()
     if not rows:
         raise RuntimeError("no downloaded tiles with elevation; run scrape first")
+    return rows
+
+
+VIEW_CACHE = "views_cache.npz"
+VIEW_FIELDS = ("views", "crops", "chroma", "texture", "laplacian", "clip_high", "clip_low", "seam", "void")
+
+
+def _load_view_cache(data_dir: Path, rows: list[sqlite3.Row]) -> ViewTable | None:
+    path = data_dir / VIEW_CACHE
+    if not path.is_file():
+        return None
+    cached = np.load(path)
+    if any(field not in cached for field in VIEW_FIELDS):
+        return None  # written before a newer measurement existed
+    ids = cached["ids"]
+    if len(ids) != len(rows) or not np.array_equal(ids, np.asarray([row["id"] for row in rows])):
+        return None  # the catalog changed since the cache was written
+    return ViewTable(
+        rows=rows,
+        views=cached["views"],
+        view_rows=cached["view_rows"],
+        **{field: cached[field] for field in VIEW_FIELDS if field != "views"},
+    )
+
+
+def _save_view_cache(data_dir: Path, table: ViewTable) -> None:
+    np.savez(
+        data_dir / VIEW_CACHE,
+        ids=np.asarray([row["id"] for row in table.rows]),
+        view_rows=table.view_rows,
+        **{field: getattr(table, field) for field in VIEW_FIELDS},
+    )
+
+
+def collect_views(data_dir: Path, workers: int | None = None, use_cache: bool = True) -> ViewTable:
+    """Read every tile once and measure all of its candidate views (cached on disk)."""
+    db = sqlite3.connect(data_dir / "catalog.sqlite3")
+    db.row_factory = sqlite3.Row
+    rows = _select_rows(db)
+    if use_cache:
+        cached = _load_view_cache(data_dir, rows)
+        if cached is not None:
+            print(f"view table loaded from {data_dir / VIEW_CACHE} ({len(cached.views):,} views)")
+            db.close()
+            return cached
     workers = workers or max(1, (os.cpu_count() or 2) - 1)
     valid_rows: list[sqlite3.Row] = []
-    view_blocks: list[np.ndarray] = []
-    row_blocks: list[np.ndarray] = []
-    crop_blocks: list[np.ndarray] = []
-    chroma_blocks: list[np.ndarray] = []
-    texture_blocks: list[np.ndarray] = []
+    blocks: dict[str, list[np.ndarray]] = {
+        key: [] for key in (*VIEW_FIELDS, "rows")
+    }
     batch_size = 1000
     with ProcessPoolExecutor(max_workers=workers) as pool, tqdm(
         total=len(rows), desc="Extracting tile views", unit="tile", dynamic_ncols=True, mininterval=1.0
@@ -156,23 +311,37 @@ def collect_views(
                 if extracted is None:
                     print(f"skip corrupt tile {row['id']}")
                     continue
-                views, crops, chroma, texture = extracted
-                view_blocks.append(views)
-                crop_blocks.append(crops)
-                chroma_blocks.append(chroma)
-                texture_blocks.append(texture)
-                row_blocks.append(np.full(len(views), len(valid_rows), dtype=np.int32))
+                for key, value in extracted.items():
+                    blocks[key].append(value)
+                blocks["rows"].append(np.full(len(extracted["views"]), len(valid_rows), dtype=np.int32))
                 valid_rows.append(row)
             progress.update(len(batch))
     db.close()
-    return (
-        valid_rows,
-        np.concatenate(view_blocks),
-        np.concatenate(row_blocks),
-        np.concatenate(crop_blocks),
-        np.concatenate(chroma_blocks),
-        np.concatenate(texture_blocks),
+    merged = {key: np.concatenate(value) for key, value in blocks.items()}
+    table = ViewTable(
+        rows=valid_rows,
+        views=merged["views"],
+        view_rows=merged["rows"],
+        crops=merged["crops"],
+        chroma=merged["chroma"],
+        texture=merged["texture"],
+        laplacian=merged["laplacian"],
+        clip_high=merged["clip_high"],
+        clip_low=merged["clip_low"],
+        seam=merged["seam"],
+        void=merged["void"],
     )
+    if use_cache and len(valid_rows) == len(rows):
+        _save_view_cache(data_dir, table)
+    return table
+
+
+def artifact_flags(table: ViewTable, laplacian_min: float = LAPLACIAN_MIN) -> dict[str, np.ndarray]:
+    return {
+        "clipped": (table.clip_high > CLIP_FRACTION) | (table.clip_low > CLIP_FRACTION) | table.void,
+        "blurry": table.laplacian < laplacian_min,
+        "seam": table.seam,
+    }
 
 
 def select_neutral_bright(
@@ -180,18 +349,18 @@ def select_neutral_bright(
     means: np.ndarray,
     chroma: np.ndarray,
     cap: float = CHROMA_CAP,
-    maximum: int = 800,
+    maximum: int = 2500,
+    target: float = TARGET_HIGH,
 ) -> tuple[np.ndarray, int]:
-    """Keep neutral-white solid views whose RGB channel spread is below ``cap``.
+    """Keep neutral solid-bright views (chroma < cap), ranked by closeness to the white target.
 
-    Returns the selected indices (whitest first, trimmed to ``maximum``) and the number
-    of views that passed the chroma filter. There is no relaxation: a tinted tile is
-    never admitted just because the library is small.
+    Returns the selected indices and the number that passed the chroma filter. There is
+    no relaxation: a tinted tile is never admitted just because the library is small.
     """
     if len(candidates) == 0:
         return candidates, 0
     passing = candidates[chroma[candidates] < cap]
-    score = means[passing] - 2.0 * chroma[passing]
+    score = -np.abs(means[passing] - target) - chroma[passing]
     ranked = passing[np.argsort(-score, kind="stable")]
     return np.sort(ranked[:maximum]), len(passing)
 
@@ -201,29 +370,86 @@ def select_views(
     means: np.ndarray,
     chroma: np.ndarray,
     texture: np.ndarray,
+    usable: np.ndarray | None = None,
     dark_views: int = 1500,
-    bright_views: int = 800,
+    bright_views: int = 2500,
     min_texture: float = MIN_TEXTURE_STD,
 ) -> tuple[np.ndarray, dict[str, float]]:
-    """Keep the darkest dark views, neutral-white bright views, and every edge view.
+    """Choose the indexed views from the artifact-free pool.
 
-    Solid views whose native texture std is below ``min_texture`` (blank cloud or
-    missing-imagery tiles) are excluded before any ranking.
+    Solid views must also show native texture (``std >= min_texture``). Dark views are
+    ranked by closeness to the dark target, neutral-white views to the white target, and
+    every artifact-free edge view is kept.
     """
+    if usable is None:
+        usable = np.ones(len(classes), dtype=bool)
     textured = texture >= min_texture
-    dark_all = np.flatnonzero(classes == DARK)
-    bright_all = np.flatnonzero(classes == BRIGHT)
+    dark_all = np.flatnonzero((classes == DARK) & usable)
+    bright_all = np.flatnonzero((classes == BRIGHT) & usable)
     dark_pool = dark_all[textured[dark_all]]
     bright_pool = bright_all[textured[bright_all]]
-    darkest = dark_pool[np.argsort(means[dark_pool], kind="stable")[:dark_views]]
-    bright, strict = select_neutral_bright(bright_pool, means, chroma, maximum=bright_views)
-    edge = np.flatnonzero(classes == EDGE)
+    nearest_dark = dark_pool[np.argsort(np.abs(means[dark_pool] - TARGET_LOW), kind="stable")[:dark_views]]
+    bright, passing = select_neutral_bright(bright_pool, means, chroma, maximum=bright_views)
+    edge = np.flatnonzero((classes == EDGE) & usable)
     info = {
-        "bright_chroma_passes": float(strict),
+        "bright_chroma_passes": float(passing),
         "textureless_dark_excluded": float(len(dark_all) - len(dark_pool)),
         "textureless_bright_excluded": float(len(bright_all) - len(bright_pool)),
     }
-    return np.sort(np.concatenate([darkest, bright, edge])), info
+    return np.sort(np.concatenate([nearest_dark, bright, edge])), info
+
+
+# -- stage-2 fine patches ---------------------------------------------------------------
+
+
+def _fine_patches_for_tile(args: tuple[bytes, tuple[int, ...]]) -> tuple[np.ndarray, np.ndarray]:
+    data, crops = args
+    patches = np.zeros((len(crops), len(FINE_ANGLES), FINE_PATCH, FINE_PATCH), dtype=np.uint8)
+    valid = np.zeros((len(crops), len(FINE_ANGLES)), dtype=np.bool_)
+    with Image.open(io.BytesIO(data)) as image:
+        gray = image.convert("L")
+    for row, crop in enumerate(crops):
+        for slot, angle in enumerate(FINE_ANGLES):
+            window = fine_image(gray, crop, angle)
+            if window is not None:
+                patches[row, slot] = np.asarray(
+                    window.resize((FINE_PATCH, FINE_PATCH), Image.Resampling.LANCZOS), dtype=np.uint8
+                )
+                valid[row, slot] = True
+    return patches, valid
+
+
+def build_fine_patches(
+    data_dir: Path, rows: list[sqlite3.Row], view_rows: np.ndarray, crops: np.ndarray, workers: int | None = None
+) -> tuple[np.ndarray, np.ndarray]:
+    """32x32 raw luminance patches for each given (tile row, crop) at every fine angle."""
+    db = sqlite3.connect(data_dir / "catalog.sqlite3")
+    db.row_factory = sqlite3.Row
+    workers = workers or max(1, (os.cpu_count() or 2) - 1)
+    patches = np.zeros((len(view_rows), len(FINE_ANGLES), FINE_PATCH, FINE_PATCH), dtype=np.uint8)
+    valid = np.zeros((len(view_rows), len(FINE_ANGLES)), dtype=np.bool_)
+    by_row: dict[int, list[int]] = {}
+    for position, row in enumerate(view_rows.tolist()):
+        by_row.setdefault(row, []).append(position)
+    tile_rows = list(by_row)
+    with ProcessPoolExecutor(max_workers=workers) as pool, tqdm(
+        total=len(tile_rows), desc="Stage-2 patches", unit="tile", dynamic_ncols=True, mininterval=1.0
+    ) as progress:
+        for start in range(0, len(tile_rows), 500):
+            batch = tile_rows[start : start + 500]
+            payloads = [
+                (_tile_bytes(db, rows[row], data_dir), tuple(int(crops[p]) for p in by_row[row])) for row in batch
+            ]
+            for row, (tile_patches, tile_valid) in zip(batch, pool.map(_fine_patches_for_tile, payloads, chunksize=10)):
+                positions = by_row[row]
+                patches[positions] = tile_patches
+                valid[positions] = tile_valid
+            progress.update(len(batch))
+    db.close()
+    return patches, valid
+
+
+# -- bundle / reporting -----------------------------------------------------------------
 
 
 def write_feature_bundle(
@@ -233,10 +459,18 @@ def write_feature_bundle(
     metadata: dict[str, np.ndarray],
     physical_tiles: int,
     augment_d4: bool = True,
-    binary_threshold: float = DEFAULT_BINARY_THRESHOLD,
+    binary_threshold: float = BINARY_THRESHOLD,
+    fine_patches: np.ndarray | None = None,
+    fine_valid: np.ndarray | None = None,
 ) -> None:
-    """Persist base views. Edge views expand 8x at load; solid views remain 1x."""
+    """Persist base views. Edge views expand 8x at load; solid views remain 1x.
+
+    ``fine_patches``/``fine_valid`` hold one row per EDGE base view, in base order.
+    """
     output.parent.mkdir(parents=True, exist_ok=True)
+    extra = {}
+    if fine_patches is not None:
+        extra = {"fine_patches": fine_patches, "fine_valid": fine_valid}
     np.savez(
         output,
         views=np.asarray(views, dtype=np.uint8).reshape(len(views), 256),
@@ -246,6 +480,7 @@ def write_feature_bundle(
         base_tile_count=np.asarray([physical_tiles], dtype=np.int64),
         binary_threshold=np.asarray([binary_threshold], dtype=np.float32),
         schema_version=np.asarray([SCHEMA_VERSION], dtype=np.int64),
+        **extra,
         **metadata,
     )
 
@@ -258,36 +493,46 @@ def _print_pool(title: str, classes: np.ndarray, total_views: int, tiles: int) -
     return counts
 
 
-def _print_chroma(classes: np.ndarray, chroma: np.ndarray) -> None:
-    bright = np.flatnonzero(classes == BRIGHT)
-    if len(bright) == 0:
-        print("chroma: no solid-bright candidates")
-        return
-    values = chroma[bright]
-    quantiles = np.percentile(values, [5, 25, 50, 75, 95])
+def _report_artifacts(classes: np.ndarray, flags: dict[str, np.ndarray]) -> dict[str, int]:
+    """Count views (that would otherwise be indexed) removed by each artifact filter."""
+    candidate = classes > 0
+    clipped = flags["clipped"] & candidate
+    blurry = flags["blurry"] & candidate & ~clipped
+    seam = flags["seam"] & candidate & ~clipped & ~blurry
+    report = {
+        "candidates": int(candidate.sum()),
+        "clipped": int(clipped.sum()),
+        "blurry": int(blurry.sum()),
+        "seam": int(seam.sum()),
+        "removed": int((clipped | blurry | seam).sum()),
+        "clipped_any": int((flags["clipped"] & candidate).sum()),
+        "blurry_any": int((flags["blurry"] & candidate).sum()),
+        "seam_any": int((flags["seam"] & candidate).sum()),
+    }
     print(
-        "solid-bright RGB-spread (max-min of mean R,G,B) percentiles (5/25/50/75/95): "
-        + " / ".join(f"{value:.1f}" for value in quantiles)
+        f"artifact filters on {report['candidates']:,} candidate views (exclusive attribution): "
+        f"clipped/void={report['clipped']:,} (>{CLIP_FRACTION:.0%} of pixels >={CLIP_HIGH} or <={CLIP_LOW}, or a pure black/white nodata strip), "
+        f"blurry={report['blurry']:,} (Laplacian var <{LAPLACIAN_MIN:g}), seam={report['seam']:,}; "
+        f"total removed={report['removed']:,}"
     )
-    for cap in (8.0, 12.0, 16.0, 22.0, 30.0):
-        print(f"  chroma < {cap:>4.0f}: {int(np.sum(values < cap)):,} of {len(values):,}")
-
-
-def _print_selection_info(info: dict[str, float]) -> None:
     print(
-        f"neutral-bright (chroma<{CHROMA_CAP:.0f}) passes={int(info['bright_chroma_passes']):,}; "
-        f"textureless (std<{MIN_TEXTURE_STD:.0f}) excluded: dark={int(info['textureless_dark_excluded']):,}, "
-        f"bright={int(info['textureless_bright_excluded']):,}"
+        f"  independent counts: clipped={report['clipped_any']:,} blurry={report['blurry_any']:,} seam={report['seam_any']:,}"
     )
+    for code, name in enumerate(CLASS_NAMES[1:], 1):
+        in_class = classes == code
+        print(
+            f"  {name}: removed clipped={int((flags['clipped'] & in_class).sum()):,} "
+            f"blurry={int((flags['blurry'] & in_class & ~flags['clipped']).sum()):,} "
+            f"seam={int((flags['seam'] & in_class & ~flags['clipped'] & ~flags['blurry']).sum()):,}"
+        )
+    return report
 
 
 def diagnose_catalog(data_dir: Path) -> dict[str, int]:
-    rows, views, _, _, chroma, texture = collect_views(data_dir)
-    classes, means, _ = classify_views(views)
-    counts = _print_pool("candidate view pool", classes, len(views), len(rows))
-    _print_chroma(classes, chroma)
-    selected, info = select_views(classes, means, chroma, texture)
-    _print_selection_info(info)
+    table = collect_views(data_dir)
+    classes, means, _ = classify_views(table.views)
+    counts = _print_pool("candidate view pool", classes, len(table.views), len(table.rows))
+    _report_artifacts(classes, artifact_flags(table))
     return counts
 
 
@@ -296,20 +541,27 @@ def build_features(
     output: Path,
     augment_d4: bool = True,
     dark_views: int = 1500,
-    bright_views: int = 800,
+    bright_views: int = 2500,
+    use_cache: bool = True,
 ) -> Path:
-    rows, views, view_rows, view_crops, chroma, texture = collect_views(data_dir)
-    classes, means, _ = classify_views(views)
-    _print_pool("candidate view pool", classes, len(views), len(rows))
-    _print_chroma(classes, chroma)
-    selected, info = select_views(classes, means, chroma, texture, dark_views, bright_views)
+    table = collect_views(data_dir, use_cache=use_cache)
+    classes, means, _ = classify_views(table.views)
+    _print_pool("candidate view pool", classes, len(table.views), len(table.rows))
+    flags = artifact_flags(table)
+    _report_artifacts(classes, flags)
+    usable = ~(flags["clipped"] | flags["blurry"] | flags["seam"])
+    selected, info = select_views(classes, means, table.chroma, table.texture, usable, dark_views, bright_views)
     if len(selected) == 0:
         raise RuntimeError("strict view filter rejected every downloaded tile")
-    _print_selection_info(info)
-    selected_rows = view_rows[selected]
+    print(
+        f"neutral-bright (chroma<{CHROMA_CAP:.0f}, mean {BRIGHT_MEAN_RANGE[0]:.0f}-{BRIGHT_MEAN_RANGE[1]:.0f}) "
+        f"passes={int(info['bright_chroma_passes']):,}; textureless (std<{MIN_TEXTURE_STD:.0f}) excluded: "
+        f"dark={int(info['textureless_dark_excluded']):,}, bright={int(info['textureless_bright_excluded']):,}"
+    )
+    selected_rows = table.view_rows[selected]
 
     def column(name: str, dtype=None) -> np.ndarray:
-        return np.asarray([row[name] for row in rows], dtype=dtype)[selected_rows]
+        return np.asarray([row[name] for row in table.rows], dtype=dtype)[selected_rows]
 
     metadata = {
         "tile_ids": column("id", np.int64),
@@ -318,29 +570,27 @@ def build_features(
         "lats": column("lat", np.float64),
         "provinces": column("province"),
         "elevations": column("elevation_m", np.float32),
-        "crops": view_crops[selected],
-        "chroma": chroma[selected],
-        "texture": texture[selected],
+        "crops": table.crops[selected],
+        "chroma": table.chroma[selected],
+        "texture": table.texture[selected],
+        "laplacian": table.laplacian[selected],
     }
     physical = len(set(metadata["tile_ids"].tolist()))
-    selected_classes, selected_means = classes[selected], means[selected]
-    if np.any(selected_classes == DARK) and np.any(selected_classes == BRIGHT):
-        dark_mean = float(selected_means[selected_classes == DARK].mean())
-        bright_mean = float(selected_means[selected_classes == BRIGHT].mean())
-        threshold = (dark_mean + bright_mean) / 2.0
-        print(
-            f"binary threshold: mean solid_dark {dark_mean:.1f}, mean solid_bright {bright_mean:.1f} "
-            f"-> midpoint {threshold:.1f}"
-        )
-    else:
-        threshold = DEFAULT_BINARY_THRESHOLD
-        print(f"binary threshold: default {threshold:.1f} (needs both solid classes)")
-    write_feature_bundle(output, views[selected], classes[selected], metadata, physical, augment_d4, threshold)
-    selected_counts = _print_pool("selected base views", classes[selected], len(selected), physical)
+    selected_classes = classes[selected]
+    edge_positions = np.flatnonzero(selected_classes == EDGE)
+    fine_patches, fine_valid = build_fine_patches(
+        data_dir, table.rows, selected_rows[edge_positions], table.crops[selected][edge_positions]
+    )
+    write_feature_bundle(
+        output, table.views[selected], selected_classes, metadata, physical, augment_d4,
+        BINARY_THRESHOLD, fine_patches, fine_valid,
+    )
+    selected_counts = _print_pool("selected base views", selected_classes, len(selected), physical)
     multiplier = 8 if augment_d4 else 1
     descriptors = selected_counts["solid_dark"] + selected_counts["solid_bright"] + selected_counts["edge"] * multiplier
     print(
         f"indexed {descriptors:,} descriptors from {physical:,} physical tiles "
-        f"(solids 1x, edges D4={'on' if augment_d4 else 'off'}); luminance {LUMINANCE_LOW:.0f}..{LUMINANCE_HIGH:.0f}; {output}"
+        f"(solids 1x, edges D4={'on' if augment_d4 else 'off'}); stage-2 patches "
+        f"{fine_patches.nbytes / 1e6:,.0f} MB, valid {int(fine_valid.sum()):,}/{fine_valid.size:,}; {output}"
     )
     return output
