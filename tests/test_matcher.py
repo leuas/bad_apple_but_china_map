@@ -218,3 +218,24 @@ def test_target_range_keeps_white_cells_solid(tmp_path):
     half = white.copy()
     half[:, :128] = black[:, :128]
     assert mapped._is_edge_cell(half).all()
+
+
+def test_solid_cooldown_falls_back_to_least_recently_used_when_pool_is_exhausted(tmp_path):
+    # Five identical white tiles but sixteen solid cells: the pool can never satisfy every cell.
+    views = np.full((5, 256), to_view(1.0), dtype=np.uint8)
+    index = write_index(tmp_path / "pool.npz", views, np.full(5, DARK, dtype=np.uint8))
+    matcher_ = TemporalMatcher(index, solid_top_k=40, max_hold=6, seed=11)
+    queries = np.ones((16, 256), dtype=np.float32)
+    usage = np.zeros(5)
+    last_seen = {}
+    gaps = []
+    for frame in range(400):
+        chosen = matcher_.match(queries, frame).indices
+        assert np.all((chosen >= 0) & (chosen < index.solid_count))  # always a valid tile, never an error
+        for tile in set(index.tile_ids[chosen].tolist()):
+            usage[tile] += 1
+            if tile in last_seen and last_seen[tile] != frame - 1:
+                gaps.append(frame - last_seen[tile])
+            last_seen[tile] = frame
+    assert usage.min() > 0  # every tile is reused once the pool is exhausted
+    assert usage.max() / usage.min() < 1.5  # ...evenly, i.e. least-recently-used first

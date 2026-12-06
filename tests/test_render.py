@@ -68,6 +68,11 @@ def test_render_clip_smoke(tmp_path):
     samples = tmp_path / "samples"
     render_clip(data_dir, features, geojson, source, output, samples, 0, 5)
     assert output.stat().st_size > 0
+    summary = json.loads(output.with_suffix(".summary.json").read_text())
+    assert summary["frames"] == 5
+    assert summary["binary_match_min"] <= summary["binary_match_median"] <= summary["binary_match_max"]
+    assert 0 <= summary["provinces_hit"] <= 34 and summary["file_size_bytes"] == output.stat().st_size
+    assert summary["render_seconds"] > 0 and summary["km_travelled"] >= 0
     assert len(list(samples.glob("*.png"))) == 5
     with Image.open(next(samples.glob("*.png"))) as frame:
         assert frame.size == (1920, 1080)

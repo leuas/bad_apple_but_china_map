@@ -5,6 +5,7 @@ import json
 import math
 import sqlite3
 import subprocess
+import time
 from collections import OrderedDict
 from pathlib import Path
 
@@ -234,6 +235,7 @@ def render_clip(
     frame_count = end_frame - start_frame
     start_seconds = start_frame / FPS
     duration = frame_count / FPS
+    started = time.monotonic()
     index = FeatureIndex(feature_path)
     matcher = TemporalMatcher(
         index,
@@ -278,6 +280,7 @@ def render_clip(
     previous_locations: list[tuple[float, float] | None] = [None] * 16
     travelled = 0.0
     match_total = 0.0
+    frame_matches: list[float] = []
     raw_mae_total = 0.0
     cell_counts = np.zeros(3)
     cell_binary = np.zeros(3)
@@ -296,6 +299,7 @@ def render_clip(
             binary, raw_mae, cell_types = cell_metrics(result, threshold)
             match_percent = 100.0 * float(binary.mean())
             match_total += match_percent
+            frame_matches.append(match_percent)
             raw_mae_total += float(raw_mae.mean())
             for kind in range(3):
                 chosen = cell_types == kind
@@ -405,11 +409,43 @@ def render_clip(
     encoder_status = encoder.wait()
     if decoder_status != 0 or encoder_status != 0:
         raise RuntimeError(f"FFmpeg failed: decoder={decoder_status}, encoder={encoder_status}")
+    elapsed = time.monotonic() - started
+    matches = np.asarray(frame_matches)
+    summary = {
+        "frames": frame_count,
+        "binary_match_mean": float(matches.mean()),
+        "binary_match_min": float(matches.min()),
+        "binary_match_median": float(np.median(matches)),
+        "binary_match_max": float(matches.max()),
+        "raw_mae_255": raw_mae_total / frame_count,
+        "unique_places": len(unique),
+        "provinces_hit": len(seen_provinces),
+        "km_travelled": travelled,
+        "binary_threshold": threshold,
+        "file_size_bytes": output_video.stat().st_size,
+        "render_seconds": elapsed,
+        "frames_per_second": frame_count / elapsed,
+        "by_cell_type": {
+            name: {
+                "cells": int(cell_counts[kind]),
+                "share": float(cell_counts[kind] / max(1.0, cell_counts.sum())),
+                "binary_match": float(cell_binary[kind] / max(1.0, cell_counts[kind])),
+                "raw_mae_255": float(cell_mae[kind] / max(1.0, cell_counts[kind])),
+            }
+            for kind, name in enumerate(CELL_TYPES)
+        },
+    }
+    output_video.with_suffix(".summary.json").write_text(json.dumps(summary, indent=2))
     print(f"rendered {output_video}")
     print(
-        f"summary average_binary_match={match_total / frame_count:.3f}% "
-        f"raw_mae={raw_mae_total / frame_count:.2f}/255 unique_places={len(unique):,} "
-        f"binary_threshold={threshold:.1f}"
+        f"summary average_binary_match={summary['binary_match_mean']:.3f}% "
+        f"min/median/max={summary['binary_match_min']:.2f}/{summary['binary_match_median']:.2f}/{summary['binary_match_max']:.2f} "
+        f"raw_mae={summary['raw_mae_255']:.2f}/255 unique_places={len(unique):,} "
+        f"provinces={len(seen_provinces)}/34 km={travelled:,.0f} binary_threshold={threshold:.1f}"
+    )
+    print(
+        f"summary file={summary['file_size_bytes'] / 1e6:.1f} MB render_time={elapsed:.0f}s "
+        f"({summary['frames_per_second']:.1f} fps)"
     )
     total_cells = max(1.0, cell_counts.sum())
     print("summary by cell type: cells  share  binary_match%  raw_MAE[0-255]")
