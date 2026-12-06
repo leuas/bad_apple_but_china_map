@@ -5,5 +5,8 @@ __pycache__/
 data/
 output/*
 !output/prototype_900_1050.mp4
+!output/prototype_sharp_900_1050.mp4
 !output/samples/
 !output/samples/*.png
+!output/samples_sharp/
+!output/samples_sharp/*.png

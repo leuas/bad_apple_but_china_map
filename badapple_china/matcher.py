@@ -24,7 +24,16 @@ class FeatureIndex:
         self.lats = bundle["lats"]
         self.provinces = bundle["provinces"]
         self.elevations = bundle["elevations"]
+        self.transforms = bundle["transforms"] if "transforms" in bundle else np.zeros(len(self.features), dtype=np.uint8)
         self.contrast = bundle["contrast"]
+        if not np.allclose(self.contrast, [20.0, 235.0]):
+            raise RuntimeError(
+                f"feature index uses obsolete luminance range {self.contrast.tolist()}; rebuild it with the index command"
+            )
+        self.base_tile_count = int(bundle["base_tile_count"][0]) if "base_tile_count" in bundle else len(self.features)
+        self.descriptors_per_tile = max(1, len(self.features) // self.base_tile_count)
+        _, self.physical_indices = np.unique(self.tile_ids, return_inverse=True)
+        self.physical_count = int(np.max(self.physical_indices)) + 1
         self.faiss = None
         try:
             import faiss  # type: ignore
@@ -57,7 +66,10 @@ class TemporalMatcher:
     def __init__(
         self,
         index: FeatureIndex,
-        top_k: int = 24,
+        solid_top_k: int = 40,
+        edge_top_k: int = 3,
+        edge_std_threshold: float = 0.1,
+        edge_cooldown_scale: float = 0.1,
         cooldown_frames: float = 45.0,
         cooldown_penalty: float = 0.045,
         hysteresis_penalty: float = 0.012,
@@ -65,46 +77,96 @@ class TemporalMatcher:
         temperature: float = 0.0015,
         seed: int = 2025,
     ):
+        if solid_top_k < 1 or edge_top_k < 1:
+            raise ValueError("solid_top_k and edge_top_k must be at least 1")
+        if edge_std_threshold < 0.0:
+            raise ValueError("edge_std_threshold cannot be negative")
+        if edge_cooldown_scale < 0.0:
+            raise ValueError("edge_cooldown_scale cannot be negative")
         self.index = index
-        self.top_k = top_k
+        self.solid_top_k = solid_top_k
+        self.edge_top_k = edge_top_k
+        self.edge_std_threshold = edge_std_threshold
+        self.edge_cooldown_scale = edge_cooldown_scale
         self.cooldown_frames = cooldown_frames
         self.cooldown_penalty = cooldown_penalty
         self.hysteresis_penalty = hysteresis_penalty
         self.max_hold = max_hold
         self.temperature = temperature
         self.rng = np.random.default_rng(seed)
-        self.last_used = np.full(len(index.features), -1e9, dtype=np.float32)
+        # D4 variants share cooldown state with their physical source tile.
+        self.last_used = np.full(index.physical_count, -1e9, dtype=np.float32)
         self.previous = np.full(16, -1, dtype=np.int64)
+        self.previous_edge = np.zeros(16, dtype=np.bool_)
         self.hold = np.zeros(16, dtype=np.int32)
 
     def match(self, queries: np.ndarray, frame_number: int) -> MatchResult:
         if queries.shape != (16, 256):
             raise ValueError(f"expected (16, 256) queries, got {queries.shape}")
-        distances, candidates = self.index.search(queries, self.top_k)
+        max_physical_candidates = max(self.solid_top_k, self.edge_top_k)
+        # D4 variants must not consume eight Top-K slots for one source tile.
+        # Search enough descriptors, then retain only each physical tile's best transform.
+        search_k = max_physical_candidates * self.index.descriptors_per_tile
+        distances, candidates = self.index.search(queries, search_k)
+        edge_cells = np.std(queries, axis=1) >= self.edge_std_threshold
         selected = np.empty(16, dtype=np.int64)
+        used_this_frame: set[int] = set()
         for cell in range(16):
-            ids = candidates[cell]
-            base = distances[cell]
+            is_edge = bool(edge_cells[cell])
+            candidate_count = self.edge_top_k if is_edge else self.solid_top_k
+            unique_positions: list[int] = []
+            seen_physical: set[int] = set()
+            for position, candidate in enumerate(candidates[cell]):
+                physical_candidate = int(self.index.physical_indices[candidate])
+                if physical_candidate in seen_physical:
+                    continue
+                seen_physical.add(physical_candidate)
+                unique_positions.append(position)
+                if len(unique_positions) == candidate_count:
+                    break
+            ids = candidates[cell, unique_positions]
+            base = distances[cell, unique_positions]
             previous = self.previous[cell]
-            if previous >= 0 and previous not in ids:
+            if previous >= 0 and bool(self.previous_edge[cell]) != is_edge:
+                self.hold[cell] = 0
+            # Solid fields retain their current tile until max-hold rotation. On an
+            # edge, a tile that fell outside the accuracy-first Top-K is discarded.
+            if not is_edge and previous >= 0 and previous not in ids:
                 exact = float(np.mean((queries[cell] - self.index.features[previous]) ** 2))
-                ids = np.append(ids, previous)
-                base = np.append(base, exact)
-            age = frame_number - self.last_used[ids]
-            cooldown = self.cooldown_penalty * np.exp(-age / self.cooldown_frames)
+                previous_physical = self.index.physical_indices[previous]
+                same_tile = np.flatnonzero(self.index.physical_indices[ids] == previous_physical)
+                if len(same_tile):
+                    ids = ids.copy()
+                    base = base.copy()
+                    ids[same_tile[0]] = previous
+                    base[same_tile[0]] = exact
+                else:
+                    ids = np.append(ids, previous)
+                    base = np.append(base, exact)
+            physical = self.index.physical_indices[ids]
+            age = frame_number - self.last_used[physical]
+            penalty = self.cooldown_penalty * (self.edge_cooldown_scale if is_edge else 1.0)
+            cooldown = penalty * np.exp(-age / self.cooldown_frames)
             if previous >= 0:
                 # Recent-use cooldown prevents global repetition, but must not fight the
                 # same cell's hysteresis on every consecutive frame.
                 cooldown = np.where(ids == previous, 0.0, cooldown)
+            if not is_edge and used_this_frame:
+                # A strong same-frame cooldown prevents one exceptional snow/water
+                # tile from filling every solid cell through its D4 variants.
+                cooldown = cooldown + np.isin(physical, list(used_this_frame)).astype(np.float32)
             cost = base + cooldown
             if previous >= 0:
-                cost = cost + (ids != previous) * self.hysteresis_penalty
-                # Even perfect static black/white cells rotate instead of freezing forever.
-                if self.hold[cell] >= self.max_hold:
+                hysteresis = self.hysteresis_penalty * (0.25 if is_edge else 1.0)
+                cost = cost + (ids != previous) * hysteresis
+                # Rotate only solid fields. Edge cells never sacrifice shape accuracy
+                # merely because a hold timer elapsed.
+                if not is_edge and self.hold[cell] >= self.max_hold:
                     cost = cost + (ids == previous) * (0.25 + 0.02 * (self.hold[cell] - self.max_hold))
-            shortlist = np.argsort(cost)[: min(6, len(cost))]
+            shortlist = np.argsort(cost)[: min(3 if is_edge else 6, len(cost))]
             local_cost = cost[shortlist]
-            probabilities = np.exp(-(local_cost - local_cost.min()) / max(self.temperature, 1e-6))
+            temperature = self.temperature * (0.2 if is_edge else 1.0)
+            probabilities = np.exp(-(local_cost - local_cost.min()) / max(temperature, 1e-6))
             probabilities /= probabilities.sum()
             choice = int(self.rng.choice(shortlist, p=probabilities))
             picked = int(ids[choice])
@@ -114,7 +176,10 @@ class TemporalMatcher:
             else:
                 self.hold[cell] = 1
             self.previous[cell] = picked
-            self.last_used[picked] = frame_number
+            self.previous_edge[cell] = is_edge
+            picked_physical = int(self.index.physical_indices[picked])
+            self.last_used[picked_physical] = frame_number
+            used_this_frame.add(picked_physical)
         matched = self.index.features[selected].reshape(4, 4, 16, 16)
         target = queries.reshape(4, 4, 16, 16)
         return MatchResult(selected, float(np.mean(np.abs(target - matched))), target, matched)

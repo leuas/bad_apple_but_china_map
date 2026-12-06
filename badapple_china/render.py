@@ -38,16 +38,23 @@ class TileCache:
     def __init__(self, data_dir: Path, size: int = 384):
         self.data_dir = data_dir
         self.size = size
-        self.cache: OrderedDict[str, Image.Image] = OrderedDict()
+        self.cache: OrderedDict[tuple[str, int], Image.Image] = OrderedDict()
 
-    def get(self, relative: str) -> Image.Image:
-        if relative in self.cache:
-            image = self.cache.pop(relative)
-            self.cache[relative] = image
+    def get(self, relative: str, transform: int = 0) -> Image.Image:
+        key = (relative, transform)
+        if key in self.cache:
+            image = self.cache.pop(key)
+            self.cache[key] = image
             return image
         with Image.open(self.data_dir / relative) as source:
             image = source.convert("RGB").resize((256, 256), Image.Resampling.LANCZOS)
-        self.cache[relative] = image
+        if transform >= 4:
+            image = image.transpose(Image.Transpose.FLIP_LEFT_RIGHT)
+        turns = transform % 4
+        rotations = (None, Image.Transpose.ROTATE_90, Image.Transpose.ROTATE_180, Image.Transpose.ROTATE_270)
+        if rotations[turns] is not None:
+            image = image.transpose(rotations[turns])
+        self.cache[key] = image
         if len(self.cache) > self.size:
             self.cache.popitem(last=False)
         return image
@@ -162,7 +169,10 @@ def render_clip(
     samples_dir: Path,
     start_frame: int = 900,
     end_frame: int = 1050,
-    top_k: int = 24,
+    solid_top_k: int = 40,
+    edge_top_k: int = 3,
+    edge_std_threshold: float = 0.1,
+    edge_cooldown_scale: float = 0.1,
     cooldown_frames: float = 45.0,
     cooldown_penalty: float = 0.045,
     hysteresis_penalty: float = 0.012,
@@ -176,7 +186,10 @@ def render_clip(
     index = FeatureIndex(feature_path)
     matcher = TemporalMatcher(
         index,
-        top_k=top_k,
+        solid_top_k=solid_top_k,
+        edge_top_k=edge_top_k,
+        edge_std_threshold=edge_std_threshold,
+        edge_cooldown_scale=edge_cooldown_scale,
         cooldown_frames=cooldown_frames,
         cooldown_penalty=cooldown_penalty,
         hysteresis_penalty=hysteresis_penalty,
@@ -225,7 +238,10 @@ def render_clip(
             canvas = Image.new("RGB", (WIDTH, HEIGHT), DARK)
             for cell, tile_index in enumerate(selected):
                 row, col = divmod(cell, 4)
-                canvas.paste(cache.get(str(index.paths[tile_index])), (28 + col * 256, 28 + row * 256))
+                canvas.paste(
+                    cache.get(str(index.paths[tile_index]), int(index.transforms[tile_index])),
+                    (28 + col * 256, 28 + row * 256),
+                )
                 location = (float(index.lons[tile_index]), float(index.lats[tile_index]))
                 if previous_locations[cell] is not None and previous_locations[cell] != location:
                     travelled += haversine_km(previous_locations[cell], location)
@@ -271,8 +287,8 @@ def render_clip(
                 draw.text((stat_x, y + 23), value, font=value_font, fill=WHITE if stat_number else ORANGE)
             draw.text((1100, 731), "LIVE MATCH PARAMETERS", font=label_font, fill=MUTED)
             parameter_lines = (
-                f"TOP-K {top_k}    COOLDOWN {cooldown_frames:.0f}f    MAX HOLD {max_hold}f",
-                f"GLOBAL STRETCH {index.contrast[0]:.1f} — {index.contrast[1]:.1f}",
+                f"TOP-K SOLID {solid_top_k} / EDGE {edge_top_k}    COOLDOWN {cooldown_frames:.0f}f",
+                f"FIXED LUMINANCE {index.contrast[0]:.0f} — {index.contrast[1]:.0f}    MAX HOLD {max_hold}f",
                 "ESRI WORLD IMAGERY + AWS TERRARIUM ELEVATION",
                 "4 × 4 TILES  •  WGS-84 INPUT  •  CHINA ALBERS HUD",
             )
@@ -280,7 +296,12 @@ def render_clip(
                 draw.text((1100, 767 + line_number * 29), line, font=small_font, fill=WHITE if line_number < 2 else MUTED)
             draw.rectangle((1100, 920, 1864, 922), fill=ORANGE)
             draw.text((1100, 944), "REAL SATELLITE LOCATIONS • 30 FPS • FRAME-SYNCHRONIZED AUDIO", font=small_font, fill=WHITE)
-            draw.text((1100, 980), "Prototype library: {:,} tiles".format(len(index.features)), font=small_font, fill=MUTED)
+            draw.text(
+                (1100, 980),
+                "Prototype library: {:,} tiles / {:,} descriptors".format(index.base_tile_count, len(index.features)),
+                font=small_font,
+                fill=MUTED,
+            )
 
             if offset in sample_offsets:
                 sample = samples_dir / f"frame_{absolute_frame:05d}.png"
