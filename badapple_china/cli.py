@@ -7,7 +7,7 @@ import sys
 from pathlib import Path
 
 from .catalog import build_catalog
-from .features import build_features
+from .features import build_features, diagnose_catalog
 from .geo import CHINA_GEOJSON_URL, download_geojson
 from .render import render_clip
 
@@ -66,7 +66,21 @@ def make_parser() -> argparse.ArgumentParser:
     index = sub.add_parser("index", help="build fixed-luminance, contrast-filtered 16x16 descriptors")
     index.add_argument("--data-dir", type=Path, default=Path("data"))
     index.add_argument("--output", type=Path, default=Path("data/features.npz"))
-    index.add_argument("--augment-d4", action="store_true", help="index all eight rotations/reflections")
+    index.add_argument(
+        "--augment-d4",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="index all eight rotations/reflections (default: enabled)",
+    )
+    index.add_argument(
+        "--max-descriptors",
+        type=int,
+        default=500_000,
+        help="cap final D4-expanded descriptor count (default: 500000)",
+    )
+
+    diagnostics = sub.add_parser("diagnose-index", help="count the candidate view pool by class")
+    diagnostics.add_argument("--data-dir", type=Path, default=Path("data"))
 
     video = sub.add_parser("download-video", help="download the source with yt-dlp")
     video.add_argument("--data-dir", type=Path, default=Path("data"))
@@ -81,9 +95,9 @@ def make_parser() -> argparse.ArgumentParser:
     render.add_argument("--start-frame", type=int, default=900)
     render.add_argument("--end-frame", type=int, default=1050, help="exclusive end frame")
     render.add_argument("--solid-top-k", type=int, default=40)
-    render.add_argument("--edge-top-k", type=int, default=3)
+    render.add_argument("--edge-top-k", type=int, default=1)
     render.add_argument("--edge-std-threshold", type=float, default=0.1)
-    render.add_argument("--edge-cooldown-scale", type=float, default=0.1)
+    render.add_argument("--edge-cooldown-scale", type=float, default=0.0)
     render.add_argument("--cooldown-frames", type=float, default=45.0)
     render.add_argument("--cooldown-penalty", type=float, default=0.045)
     render.add_argument("--hysteresis-penalty", type=float, default=0.012)
@@ -105,10 +119,11 @@ def make_parser() -> argparse.ArgumentParser:
         default=True,
         help="index all eight rotations/reflections (default: enabled)",
     )
+    prototype.add_argument("--max-descriptors", type=int, default=500_000)
     prototype.add_argument("--solid-top-k", type=int, default=40)
-    prototype.add_argument("--edge-top-k", type=int, default=3)
+    prototype.add_argument("--edge-top-k", type=int, default=1)
     prototype.add_argument("--edge-std-threshold", type=float, default=0.1)
-    prototype.add_argument("--edge-cooldown-scale", type=float, default=0.1)
+    prototype.add_argument("--edge-cooldown-scale", type=float, default=0.0)
     prototype.add_argument("--cooldown-frames", type=float, default=45.0)
     prototype.add_argument("--cooldown-penalty", type=float, default=0.045)
     prototype.add_argument("--hysteresis-penalty", type=float, default=0.012)
@@ -124,7 +139,9 @@ def main() -> None:
         download_geojson(args.geojson)
         asyncio.run(build_catalog(args.data_dir, args.geojson, args.limit, args.seed, args.concurrency, args.rate))
     elif args.command == "index":
-        build_features(args.data_dir, args.output, args.augment_d4)
+        build_features(args.data_dir, args.output, args.augment_d4, args.max_descriptors)
+    elif args.command == "diagnose-index":
+        diagnose_catalog(args.data_dir)
     elif args.command == "download-video":
         print(download_video(args.data_dir, args.video_url))
     elif args.command == "render":
@@ -137,7 +154,7 @@ def main() -> None:
     elif args.command == "prototype":
         download_geojson(args.geojson)
         asyncio.run(build_catalog(args.data_dir, args.geojson, 3000, args.seed, args.concurrency, args.rate))
-        build_features(args.data_dir, args.features, args.augment_d4)
+        build_features(args.data_dir, args.features, args.augment_d4, args.max_descriptors)
         source = args.source_video or download_video(args.data_dir, args.video_url)
         render_clip(
             args.data_dir, args.features, args.geojson, source, args.output, args.samples_dir,

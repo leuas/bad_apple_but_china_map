@@ -10,3 +10,9 @@ output/*
 !output/samples/*.png
 !output/samples_sharp/
 !output/samples_sharp/*.png
+!output/prototype_60k_900_1050.mp4
+!output/samples_60k/
+!output/samples_60k/*.png
+!output/prototype_crops_900_1050.mp4
+!output/samples_crops/
+!output/samples_crops/*.png

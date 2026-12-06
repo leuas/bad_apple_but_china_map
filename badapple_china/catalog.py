@@ -10,6 +10,7 @@ from pathlib import Path
 import aiohttp
 import numpy as np
 from PIL import Image
+from tqdm import tqdm
 
 from .geo import ChinaProvinces, lonlat_to_tile, sample_tiles
 
@@ -29,6 +30,7 @@ CREATE TABLE IF NOT EXISTS tiles (
   sample_zone TEXT NOT NULL,
   image_path TEXT,
   image_bytes INTEGER,
+  image_blob BLOB,
   elevation_m REAL,
   status TEXT NOT NULL DEFAULT 'queued',
   attempts INTEGER NOT NULL DEFAULT 0,
@@ -47,6 +49,9 @@ def connect(path: Path) -> sqlite3.Connection:
     db = sqlite3.connect(path)
     db.row_factory = sqlite3.Row
     db.executescript(SCHEMA)
+    columns = {row[1] for row in db.execute("PRAGMA table_info(tiles)")}
+    if "image_blob" not in columns:
+        db.execute("ALTER TABLE tiles ADD COLUMN image_blob BLOB")
     db.execute("PRAGMA journal_mode=WAL")
     return db
 
@@ -71,6 +76,7 @@ class DownloadResult:
     tile_id: int
     path: str | None
     size: int | None
+    blob: bytes | None
     error: str | None
 
 
@@ -112,9 +118,30 @@ async def _download_image(
         tmp = destination.with_suffix(".part")
         tmp.write_bytes(data)
         tmp.replace(destination)
-        return DownloadResult(tile_id, str(relative), len(data), None)
+        return DownloadResult(tile_id, str(relative), len(data), data, None)
     except Exception as exc:  # each failure is persisted and can be resumed
-        return DownloadResult(tile_id, None, None, f"{type(exc).__name__}: {exc}")
+        return DownloadResult(tile_id, None, None, None, f"{type(exc).__name__}: {exc}")
+
+
+def backfill_image_blobs(db: sqlite3.Connection, data_dir: Path, target_count: int) -> None:
+    rows = db.execute(
+        """SELECT id, image_path FROM tiles WHERE status='downloaded' AND image_blob IS NULL
+           AND id IN (SELECT id FROM tiles ORDER BY id LIMIT ?) ORDER BY id""",
+        (target_count,),
+    ).fetchall()
+    if not rows:
+        return
+    for number, row in enumerate(tqdm(rows, desc="JPEG BLOB migration", unit="tile", dynamic_ncols=True, mininterval=1.0), 1):
+        path = data_dir / row["image_path"]
+        data = path.read_bytes()
+        with Image.open(io.BytesIO(data)) as image:
+            image.verify()
+        db.execute(
+            "UPDATE tiles SET image_blob=?, image_bytes=? WHERE id=?",
+            (data, len(data), row["id"]),
+        )
+        if number % 250 == 0 or number == len(rows):
+            db.commit()
 
 
 async def download_imagery(
@@ -132,6 +159,18 @@ async def download_imagery(
     ).fetchall()
     if not rows:
         return
+    already_done = target_count - len(rows)
+    failures = 0
+    progress = tqdm(
+        total=target_count,
+        initial=already_done,
+        desc="Esri imagery",
+        unit="tile",
+        dynamic_ncols=True,
+        smoothing=0.05,
+        mininterval=1.0,
+        bar_format="{l_bar}{bar}| {n_fmt}/{total_fmt} [{elapsed}<{remaining}, {rate_fmt}]{postfix}",
+    )
     timeout = aiohttp.ClientTimeout(total=45)
     headers = {"User-Agent": "badapple-china-research/0.1"}
     limiter = RateLimiter(rate)
@@ -142,24 +181,33 @@ async def download_imagery(
             async with semaphore:
                 return await _download_image(row, data_dir, session, limiter)
 
-        tasks = [asyncio.create_task(bounded(row)) for row in rows]
         completed = 0
-        for task in asyncio.as_completed(tasks):
-            result = await task
-            completed += 1
-            if result.error:
-                db.execute(
-                    "UPDATE tiles SET status='error', attempts=attempts+1, error=?, updated_at=CURRENT_TIMESTAMP WHERE id=?",
-                    (result.error, result.tile_id),
-                )
-            else:
-                db.execute(
-                    "UPDATE tiles SET status='downloaded', image_path=?, image_bytes=?, attempts=attempts+1, error=NULL, updated_at=CURRENT_TIMESTAMP WHERE id=?",
-                    (result.path, result.size, result.tile_id),
-                )
-            if completed % 25 == 0 or completed == len(tasks):
-                db.commit()
-                print(f"imagery {completed:,}/{len(tasks):,}", flush=True)
+        # Batches prevent tens of thousands of completed Tasks from retaining
+        # all JPEG byte results in memory until the full scrape ends.
+        for batch_start in range(0, len(rows), 500):
+            batch = rows[batch_start : batch_start + 500]
+            tasks = [asyncio.create_task(bounded(row)) for row in batch]
+            for task in asyncio.as_completed(tasks):
+                result = await task
+                completed += 1
+                progress.update(1)
+                if result.error:
+                    failures += 1
+                    progress.set_postfix(errors=failures)
+                    db.execute(
+                        "UPDATE tiles SET status='error', attempts=attempts+1, error=?, updated_at=CURRENT_TIMESTAMP WHERE id=?",
+                        (result.error, result.tile_id),
+                    )
+                else:
+                    db.execute(
+                        """UPDATE tiles SET status='downloaded', image_path=?, image_bytes=?, image_blob=?,
+                           attempts=attempts+1, error=NULL, updated_at=CURRENT_TIMESTAMP WHERE id=?""",
+                        (result.path, result.size, result.blob, result.tile_id),
+                    )
+                if completed % 100 == 0 or completed == len(rows):
+                    db.commit()
+            del tasks
+    progress.close()
     db.commit()
 
 
@@ -219,9 +267,11 @@ async def download_elevations(
 
         tasks = [asyncio.create_task(get_tile(x, y)) for x, y in grouped]
         completed = 0
+        progress = tqdm(total=len(tasks), desc="AWS elevation", unit="source tile", dynamic_ncols=True, mininterval=1.0)
         for task in asyncio.as_completed(tasks):
             (x, y), result = await task
             completed += 1
+            progress.update(1)
             if not isinstance(result, Exception):
                 rgb = np.asarray(Image.open(io.BytesIO(result)).convert("RGB"), dtype=np.float32)
                 for row in grouped[(x, y)]:
@@ -237,7 +287,7 @@ async def download_elevations(
                     db.execute("UPDATE tiles SET elevation_m=? WHERE id=?", (elevation, row["id"]))
             if completed % 20 == 0 or completed == len(tasks):
                 db.commit()
-                print(f"elevation {completed:,}/{len(tasks):,} source tiles", flush=True)
+        progress.close()
     db.commit()
 
 
@@ -252,19 +302,34 @@ async def build_catalog(
     db = connect(data_dir / "catalog.sqlite3")
     provinces = ChinaProvinces(geojson_path)
     existing = db.execute("SELECT COUNT(*) FROM tiles").fetchone()[0]
-    if existing < count:
-        candidates = sample_tiles(provinces, count, seed)
-        db.executemany(
-            """INSERT OR IGNORE INTO tiles
-               (z,x,y,lon,lat,province,province_code,sample_zone)
-               VALUES (?,?,?,?,?,?,?,?)""",
-            candidates,
-        )
+    round_number = 0
+    while existing < count:
+        needed = count - existing
+        # A small remainder can collide with the already dense catalog. Generate
+        # a reserve batch, then stop inserts exactly at the requested row count.
+        candidates = sample_tiles(provinces, max(needed, 1000), seed + round_number)
+        before = existing
+        for candidate in candidates:
+            cursor = db.execute(
+                """INSERT OR IGNORE INTO tiles
+                   (z,x,y,lon,lat,province,province_code,sample_zone)
+                   VALUES (?,?,?,?,?,?,?,?)""",
+                candidate,
+            )
+            if cursor.rowcount:
+                existing += 1
+                if existing == count:
+                    break
         db.commit()
+        round_number += 1
+        if existing == before and round_number >= 20:
+            raise RuntimeError("targeted sampler could not produce a new unique tile after 20 reserve batches")
     total = db.execute("SELECT COUNT(*) FROM tiles").fetchone()[0]
     if total < count:
         raise RuntimeError(f"catalog has {total} tiles but {count} were requested")
+    backfill_image_blobs(db, data_dir, count)
     await download_imagery(db, data_dir, count, concurrency, rate)
+    backfill_image_blobs(db, data_dir, count)
     await download_elevations(db, data_dir, count, concurrency=min(12, concurrency), rate=rate)
     good = db.execute(
         """SELECT COUNT(*) FROM tiles WHERE status='downloaded' AND elevation_m IS NOT NULL

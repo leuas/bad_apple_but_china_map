@@ -1,7 +1,9 @@
 from __future__ import annotations
 
+import io
 import json
 import math
+import sqlite3
 import subprocess
 from collections import OrderedDict
 from pathlib import Path
@@ -10,10 +12,17 @@ import numpy as np
 from PIL import Image, ImageDraw, ImageFont, ImageOps
 from pyproj import Transformer
 
+from .features import crop_box
 from .geo import haversine_km
 from .matcher import FeatureIndex, TemporalMatcher
 
 WIDTH, HEIGHT, FPS = 1920, 1080, 30
+DISPLAY_LEVEL_LOW, DISPLAY_LEVEL_HIGH = 20.0, 205.0
+# One subtle global levels curve for every displayed satellite tile.
+LEVELS_LUT = [
+    int(round(min(255.0, max(0.0, (value - DISPLAY_LEVEL_LOW) / (DISPLAY_LEVEL_HIGH - DISPLAY_LEVEL_LOW) * 255.0))))
+    for value in range(256)
+] * 3
 ORANGE = (255, 126, 28)
 DARK = (11, 14, 18)
 PANEL = (20, 25, 31)
@@ -38,16 +47,32 @@ class TileCache:
     def __init__(self, data_dir: Path, size: int = 384):
         self.data_dir = data_dir
         self.size = size
-        self.cache: OrderedDict[tuple[str, int], Image.Image] = OrderedDict()
+        self.db = sqlite3.connect(data_dir / "catalog.sqlite3")
+        self.cache: OrderedDict[tuple[str, int, int], Image.Image] = OrderedDict()
 
-    def get(self, relative: str, transform: int = 0) -> Image.Image:
-        key = (relative, transform)
+    def get(
+        self, relative: str, transform: int = 0, tile_id: int | None = None, crop: int = 0
+    ) -> Image.Image:
+        key = (relative, transform, crop)
         if key in self.cache:
             image = self.cache.pop(key)
             self.cache[key] = image
             return image
-        with Image.open(self.data_dir / relative) as source:
-            image = source.convert("RGB").resize((256, 256), Image.Resampling.LANCZOS)
+        path = self.data_dir / relative
+        if path.is_file():
+            source_context = Image.open(path)
+        elif tile_id is not None:
+            row = self.db.execute("SELECT image_blob FROM tiles WHERE id=?", (tile_id,)).fetchone()
+            if row is None or row[0] is None:
+                raise FileNotFoundError(f"tile {tile_id} has neither cached path nor JPEG BLOB")
+            source_context = Image.open(io.BytesIO(row[0]))
+        else:
+            raise FileNotFoundError(path)
+        with source_context as source:
+            rgb = source.convert("RGB")
+            if crop:
+                rgb = rgb.crop(crop_box(crop, rgb.width))
+            image = rgb.resize((256, 256), Image.Resampling.LANCZOS).point(LEVELS_LUT)
         if transform >= 4:
             image = image.transpose(Image.Transpose.FLIP_LEFT_RIGHT)
         turns = transform % 4
@@ -170,9 +195,9 @@ def render_clip(
     start_frame: int = 900,
     end_frame: int = 1050,
     solid_top_k: int = 40,
-    edge_top_k: int = 3,
+    edge_top_k: int = 1,
     edge_std_threshold: float = 0.1,
-    edge_cooldown_scale: float = 0.1,
+    edge_cooldown_scale: float = 0.0,
     cooldown_frames: float = 45.0,
     cooldown_penalty: float = 0.045,
     hysteresis_penalty: float = 0.012,
@@ -224,6 +249,7 @@ def render_clip(
     seen_provinces: set[str] = set()
     previous_locations: list[tuple[float, float] | None] = [None] * 16
     travelled = 0.0
+    match_total = 0.0
     try:
         for offset in range(frame_count):
             data = _read_exact(decoder.stdout, 640 * 480 * 3)
@@ -234,12 +260,19 @@ def render_clip(
             absolute_frame = start_frame + offset
             result = matcher.match(queries, absolute_frame)
             selected = result.indices
+            match_percent = max(0.0, 100.0 * (1.0 - result.mean_absolute_error))
+            match_total += match_percent
 
             canvas = Image.new("RGB", (WIDTH, HEIGHT), DARK)
             for cell, tile_index in enumerate(selected):
                 row, col = divmod(cell, 4)
                 canvas.paste(
-                    cache.get(str(index.paths[tile_index]), int(index.transforms[tile_index])),
+                    cache.get(
+                        str(index.paths[tile_index]),
+                        int(index.transforms[tile_index]),
+                        int(index.tile_ids[tile_index]),
+                        int(index.crops[tile_index]),
+                    ),
                     (28 + col * 256, 28 + row * 256),
                 )
                 location = (float(index.lons[tile_index]), float(index.lats[tile_index]))
@@ -274,7 +307,7 @@ def render_clip(
 
             stat_x = 1520
             stats = [
-                ("MATCH %", f"{max(0.0, 100.0 * (1.0 - result.mean_absolute_error)):.1f}%"),
+                ("MATCH %", f"{match_percent:.1f}%"),
                 ("MEAN ALTITUDE", f"{np.mean(index.elevations[selected]):,.0f} m"),
                 ("KM TRAVELLED", f"{travelled:,.0f}"),
                 ("FRAME", f"{absolute_frame:05d}"),
@@ -288,9 +321,9 @@ def render_clip(
             draw.text((1100, 731), "LIVE MATCH PARAMETERS", font=label_font, fill=MUTED)
             parameter_lines = (
                 f"TOP-K SOLID {solid_top_k} / EDGE {edge_top_k}    COOLDOWN {cooldown_frames:.0f}f",
-                f"FIXED LUMINANCE {index.contrast[0]:.0f} — {index.contrast[1]:.0f}    MAX HOLD {max_hold}f",
+                f"FIXED LUMINANCE {index.contrast[0]:.0f} — {index.contrast[1]:.0f}    DISPLAY LEVELS {DISPLAY_LEVEL_LOW:.0f} — {DISPLAY_LEVEL_HIGH:.0f}",
                 "ESRI WORLD IMAGERY + AWS TERRARIUM ELEVATION",
-                "4 × 4 TILES  •  WGS-84 INPUT  •  CHINA ALBERS HUD",
+                f"MAX HOLD {max_hold}f    10 VIEWS/TILE × D4 8×    4 × 4 TILES    WGS-84",
             )
             for line_number, line in enumerate(parameter_lines):
                 draw.text((1100, 767 + line_number * 29), line, font=small_font, fill=WHITE if line_number < 2 else MUTED)
@@ -298,7 +331,7 @@ def render_clip(
             draw.text((1100, 944), "REAL SATELLITE LOCATIONS • 30 FPS • FRAME-SYNCHRONIZED AUDIO", font=small_font, fill=WHITE)
             draw.text(
                 (1100, 980),
-                "Prototype library: {:,} tiles / {:,} descriptors".format(index.base_tile_count, len(index.features)),
+                "Index library: {:,} tiles / {:,} descriptors".format(index.base_tile_count, len(index.features)),
                 font=small_font,
                 fill=MUTED,
             )
@@ -332,4 +365,5 @@ def render_clip(
     if decoder_status != 0 or encoder_status != 0:
         raise RuntimeError(f"FFmpeg failed: decoder={decoder_status}, encoder={encoder_status}")
     print(f"rendered {output_video}")
+    print(f"summary average_match={match_total / frame_count:.3f}% unique_places={len(unique):,}")
     return output_video

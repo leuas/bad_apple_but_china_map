@@ -5,6 +5,11 @@ from pathlib import Path
 
 import numpy as np
 
+from .features import LUMINANCE_HIGH, LUMINANCE_LOW, SCHEMA_VERSION, d4_variants
+
+MAX_SEARCH_K = 4096
+IVF_THRESHOLD = 500_000
+
 
 @dataclass(frozen=True)
 class MatchResult:
@@ -17,47 +22,63 @@ class MatchResult:
 class FeatureIndex:
     def __init__(self, feature_path: Path):
         bundle = np.load(feature_path)
-        self.features = bundle["features"].astype(np.float32)
-        self.tile_ids = bundle["tile_ids"]
-        self.paths = bundle["paths"]
-        self.lons = bundle["lons"]
-        self.lats = bundle["lats"]
-        self.provinces = bundle["provinces"]
-        self.elevations = bundle["elevations"]
-        self.transforms = bundle["transforms"] if "transforms" in bundle else np.zeros(len(self.features), dtype=np.uint8)
+        if "schema_version" not in bundle or int(bundle["schema_version"][0]) != SCHEMA_VERSION:
+            raise RuntimeError("feature index schema is obsolete; rebuild it with the index command")
         self.contrast = bundle["contrast"]
-        if not np.allclose(self.contrast, [20.0, 235.0]):
+        if not np.allclose(self.contrast, [LUMINANCE_LOW, LUMINANCE_HIGH]):
             raise RuntimeError(
                 f"feature index uses obsolete luminance range {self.contrast.tolist()}; rebuild it with the index command"
             )
-        self.base_tile_count = int(bundle["base_tile_count"][0]) if "base_tile_count" in bundle else len(self.features)
-        self.descriptors_per_tile = max(1, len(self.features) // self.base_tile_count)
+        views = bundle["views"].reshape(-1, 16, 16)
+        self.augment_d4 = bool(bundle["augment_d4"][0])
+        repeat = 8 if self.augment_d4 else 1
+        if self.augment_d4:
+            views = d4_variants(views)
+        self.features = np.clip(
+            (views.reshape(len(views), 256).astype(np.float32) - LUMINANCE_LOW) / (LUMINANCE_HIGH - LUMINANCE_LOW),
+            0.0,
+            1.0,
+        )
+        self.tile_ids = np.repeat(bundle["tile_ids"], repeat)
+        self.paths = np.repeat(bundle["paths"], repeat)
+        self.lons = np.repeat(bundle["lons"], repeat)
+        self.lats = np.repeat(bundle["lats"], repeat)
+        self.provinces = np.repeat(bundle["provinces"], repeat)
+        self.elevations = np.repeat(bundle["elevations"], repeat)
+        self.crops = np.repeat(bundle["crops"], repeat)
+        self.tile_classes = np.repeat(bundle["tile_classes"], repeat)
+        self.transforms = (
+            np.tile(np.arange(8, dtype=np.uint8), len(self.features) // 8)
+            if self.augment_d4
+            else np.zeros(len(self.features), dtype=np.uint8)
+        )
+        self.base_tile_count = int(bundle["base_tile_count"][0])
         _, self.physical_indices = np.unique(self.tile_ids, return_inverse=True)
         self.physical_count = int(np.max(self.physical_indices)) + 1
-        self.faiss = None
-        try:
-            import faiss  # type: ignore
+        self.max_variants = int(np.bincount(self.physical_indices).max())
+        import faiss  # type: ignore
 
-            self.faiss = faiss.IndexFlatL2(self.features.shape[1])
+        dimension = self.features.shape[1]
+        if len(self.features) > IVF_THRESHOLD:
+            lists = int(4 * len(self.features) ** 0.5)
+            quantizer = faiss.IndexFlatL2(dimension)
+            self.faiss = faiss.IndexIVFFlat(quantizer, dimension, lists)
+            rng = np.random.default_rng(2025)
+            train = self.features[rng.choice(len(self.features), size=min(len(self.features), lists * 40), replace=False)]
+            self.faiss.train(train)
             self.faiss.add(self.features)
-            print("matcher backend: FAISS")
-        except ImportError:
-            print("matcher backend: NumPy")
+            self.faiss.nprobe = 32
+            print(f"matcher backend: FAISS IndexIVFFlat ({lists} lists, nprobe 32)")
+        else:
+            self.faiss = faiss.IndexFlatL2(dimension)
+            self.faiss.add(self.features)
+            print("matcher backend: FAISS IndexFlatL2")
 
     def search(self, queries: np.ndarray, k: int) -> tuple[np.ndarray, np.ndarray]:
         k = min(k, len(self.features))
         queries = np.ascontiguousarray(queries, dtype=np.float32)
-        if self.faiss is not None:
-            distances, indices = self.faiss.search(queries, k)
-            return distances / self.features.shape[1], indices
-        # 16 queries x 60k x 256 stays bounded and avoids a giant broadcast tensor.
-        query_norm = np.sum(queries * queries, axis=1, keepdims=True)
-        feature_norm = np.sum(self.features * self.features, axis=1)[None, :]
-        distances = np.maximum(0.0, query_norm + feature_norm - 2.0 * queries @ self.features.T)
-        chosen = np.argpartition(distances, k - 1, axis=1)[:, :k]
-        chosen_distances = np.take_along_axis(distances, chosen, axis=1) / self.features.shape[1]
-        order = np.argsort(chosen_distances, axis=1)
-        return np.take_along_axis(chosen_distances, order, axis=1), np.take_along_axis(chosen, order, axis=1)
+        distances, indices = self.faiss.search(queries, k)
+        return distances / self.features.shape[1], indices
 
 
 class TemporalMatcher:
@@ -67,9 +88,9 @@ class TemporalMatcher:
         self,
         index: FeatureIndex,
         solid_top_k: int = 40,
-        edge_top_k: int = 3,
+        edge_top_k: int = 1,
         edge_std_threshold: float = 0.1,
-        edge_cooldown_scale: float = 0.1,
+        edge_cooldown_scale: float = 0.0,
         cooldown_frames: float = 45.0,
         cooldown_penalty: float = 0.045,
         hysteresis_penalty: float = 0.012,
@@ -103,20 +124,30 @@ class TemporalMatcher:
     def match(self, queries: np.ndarray, frame_number: int) -> MatchResult:
         if queries.shape != (16, 256):
             raise ValueError(f"expected (16, 256) queries, got {queries.shape}")
-        max_physical_candidates = max(self.solid_top_k, self.edge_top_k)
-        # D4 variants must not consume eight Top-K slots for one source tile.
-        # Search enough descriptors, then retain only each physical tile's best transform.
-        search_k = max_physical_candidates * self.index.descriptors_per_tile
-        distances, candidates = self.index.search(queries, search_k)
         edge_cells = np.std(queries, axis=1) >= self.edge_std_threshold
+        # Edge Top-K can be tiny; solid Top-K needs many descriptors because the
+        # crops/D4 variants of one tile are collapsed to one physical candidate.
+        found: dict[int, tuple[np.ndarray, np.ndarray]] = {}
+        for want_edge in (False, True):
+            cells = np.flatnonzero(edge_cells == want_edge)
+            if len(cells) == 0:
+                continue
+            physical_k = self.edge_top_k if want_edge else self.solid_top_k
+            search_k = min(physical_k * self.index.max_variants, MAX_SEARCH_K)
+            distances, candidates = self.index.search(queries[cells], search_k)
+            for offset, cell in enumerate(cells):
+                found[int(cell)] = (distances[offset], candidates[offset])
         selected = np.empty(16, dtype=np.int64)
         used_this_frame: set[int] = set()
         for cell in range(16):
             is_edge = bool(edge_cells[cell])
             candidate_count = self.edge_top_k if is_edge else self.solid_top_k
+            cell_distances, cell_candidates = found[cell]
             unique_positions: list[int] = []
             seen_physical: set[int] = set()
-            for position, candidate in enumerate(candidates[cell]):
+            for position, candidate in enumerate(cell_candidates):
+                if candidate < 0:
+                    continue
                 physical_candidate = int(self.index.physical_indices[candidate])
                 if physical_candidate in seen_physical:
                     continue
@@ -124,8 +155,8 @@ class TemporalMatcher:
                 unique_positions.append(position)
                 if len(unique_positions) == candidate_count:
                     break
-            ids = candidates[cell, unique_positions]
-            base = distances[cell, unique_positions]
+            ids = cell_candidates[unique_positions]
+            base = cell_distances[unique_positions]
             previous = self.previous[cell]
             if previous >= 0 and bool(self.previous_edge[cell]) != is_edge:
                 self.hold[cell] = 0
