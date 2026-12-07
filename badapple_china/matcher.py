@@ -485,27 +485,34 @@ class TemporalMatcher:
 
     # -- matching -------------------------------------------------------------------
 
-    def _local_bright_penalty(self, cell: int, ids: np.ndarray, physical: np.ndarray, frame: FrameUse) -> np.ndarray:
-        """Cost added to a bright solid cell's candidates under local (non-adjacent) uniqueness.
+    def _local_bright_filter(
+        self, cell: int, ids: np.ndarray, physical: np.ndarray, frame: FrameUse
+    ) -> tuple[np.ndarray, np.ndarray]:
+        """(keep mask, soft cost) for a bright solid cell's candidates under local uniqueness.
 
-        Blocked outright: tiles an edge cell shows, then tiles on a touching cell. Otherwise a tile
-        costs more the more often the frame already shows it, a little more the closer that is,
-        and more again if the very same view is already on screen.
+        Tiles an edge cell shows, then tiles on a touching cell, are excluded; if that would leave
+        nothing, the touching-cell rule and finally the edge rule are relaxed in turn. Among the rest a
+        tile costs a little more for each time the frame already shows it, a little more the closer
+        the nearest copy is, and more again if the very same view is on screen. The costs stay far
+        below the gap between a bright and a dark tile, so they only ever reorder bright tiles.
         """
         neighbors = frame.neighbor_tiles(cell)
-        penalty = np.zeros(len(ids), dtype=np.float32)
+        edge_blocked = np.asarray([tile in frame.edge_tiles for tile in physical.tolist()], dtype=bool)
+        near_blocked = np.asarray([tile in neighbors for tile in physical.tolist()], dtype=bool)
+        keep = ~(edge_blocked | near_blocked)
+        if not keep.any():
+            keep = ~edge_blocked
+        if not keep.any():
+            keep = np.ones(len(ids), dtype=bool)
         span = max(frame.grid - 1, 1)
+        penalty = np.zeros(len(ids), dtype=np.float32)
         for position, tile in enumerate(physical.tolist()):
-            if tile in frame.edge_tiles:
-                penalty[position] += 1000.0
-            if tile in neighbors:
-                penalty[position] += 500.0
             if tile in frame.positions:
-                penalty[position] += float(len(frame.positions[tile]))
-                penalty[position] += 0.04 * (span - frame.nearest_distance(tile, cell)) / span
+                penalty[position] += 0.02 * len(frame.positions[tile])
+                penalty[position] += 0.01 * (span - frame.nearest_distance(tile, cell)) / span
             if int(ids[position]) in frame.descriptors:
-                penalty[position] += 0.3
-        return penalty
+                penalty[position] += 0.02
+        return keep, penalty
 
     def _held_solids(
         self, solid_cells: np.ndarray, frame_number: int, frame: FrameUse, is_bright: np.ndarray
@@ -620,6 +627,8 @@ class TemporalMatcher:
                     continue
                 if self.solid_allowed is not None and not self.solid_allowed[candidate]:
                     continue
+                if local and index.tile_classes[candidate] != "solid_bright":
+                    continue  # a bright cell under local uniqueness never settles for a dark tile
                 physical_candidate = int(index.physical_indices[candidate])
                 if physical_candidate in seen_physical and not local:
                     continue
@@ -646,6 +655,10 @@ class TemporalMatcher:
                     ids = np.append(ids, previous)
                     base = np.append(base, exact)
             physical = index.physical_indices[ids]
+            local_cost = None
+            if local:
+                keep, local_cost = self._local_bright_filter(cell, ids, physical, frame)
+                ids, base, physical, local_cost = ids[keep], base[keep], physical[keep], local_cost[keep]
             age = frame_number - self.last_used[physical]
             cooldown = self.cooldown_penalty * np.exp(-age / self.cooldown_frames)
             if previous >= 0:
@@ -653,7 +666,7 @@ class TemporalMatcher:
                 # same cell's hysteresis on every consecutive frame.
                 cooldown = np.where(ids == previous, 0.0, cooldown)
             if local:
-                cooldown = cooldown + self._local_bright_penalty(cell, ids, physical, frame)
+                cooldown = cooldown + local_cost
             elif used_this_frame:
                 cooldown = cooldown + np.isin(physical, list(used_this_frame)).astype(np.float32)
             cost = base + cooldown

@@ -528,3 +528,15 @@ def test_reused_tiles_prefer_a_different_view_and_the_farthest_cell(tmp_path):
             # the same view repeating is only acceptable once both of the tile's views are on screen
             assert len({d for t, d in zip(tiles.tolist(), descriptors.tolist()) if t == tile}) == 2
         first_use.setdefault(tile, descriptor)
+
+
+def test_local_uniqueness_never_swaps_a_bright_cell_onto_a_dark_tile(tmp_path):
+    # A small bright pool must be reused, not abandoned for the (always available) dark tiles.
+    views = np.concatenate([np.full((12, 256), to_view(1.0)), np.full((100, 256), to_view(0.1))]).astype(np.uint8)
+    kinds = np.concatenate([np.full(12, BRIGHT), np.full(100, DARK)]).astype(np.uint8)
+    index = write_index(tmp_path / "mixed.npz", views, kinds, augment_d4=False)
+    matcher_ = TemporalMatcher(index, solid_top_k=0, cells=64, bright_local_unique=True, seed=4)
+    for frame in range(10):
+        result = matcher_.match(np.ones((64, 256), dtype=np.float32), frame)
+        assert set(index.tile_classes[result.indices]) == {"solid_bright"}
+        assert_local_rules(index, result, np.zeros(64, dtype=bool))
