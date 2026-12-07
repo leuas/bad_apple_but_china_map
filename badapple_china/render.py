@@ -31,7 +31,7 @@ LIGHT_SETTINGS = {
     "stage2_angles": (-30.0, -15.0, 0.0, 15.0, 30.0),
     "stage2_shifts": (0,),
     "solid_hold": 4,  # frames a solid cell keeps its tile (staggered across cells)
-    "bright_tiles": 90,  # cleanest neutral-white physical tiles kept at runtime
+    "bright_tiles": 36,  # cleanest neutral-white physical tiles kept at runtime
 }
 
 ORANGE = (255, 126, 28)
@@ -252,6 +252,7 @@ def render_clip(
     stage2_shifts: tuple[int, ...] | None = None,
     solid_hold: int | None = None,
     bright_tiles: int | None = None,
+    bright_local_unique: bool | None = None,
 ) -> Path:
     if end_frame <= start_frame:
         raise ValueError("end_frame must be greater than start_frame")
@@ -269,6 +270,8 @@ def render_clip(
         solid_hold = light_settings["solid_hold"] if solid_hold is None else solid_hold
         bright_tiles = light_settings["bright_tiles"] if bright_tiles is None else bright_tiles
     solid_hold, bright_tiles = solid_hold or 0, bright_tiles or 0
+    if bright_local_unique is None:  # bright cells may repeat a tile away from their neighbours on big light grids
+        bright_local_unique = light and grid > 4
     cells = grid * grid
     cell_px = GRID_PIXELS // grid
     frame_count = end_frame - start_frame
@@ -278,11 +281,14 @@ def render_clip(
     index = FeatureIndex(feature_path)
     solid_allowed = None
     if bright_tiles:
-        solid_allowed, bright_info = select_bright_solids(index, data_dir, bright_tiles, min_tiles=cells + 16)
+        # Under local uniqueness a small pool is fine; otherwise a full-white frame needs cells + 16 tiles.
+        floor = 1 if bright_local_unique else cells + 16
+        solid_allowed, bright_info = select_bright_solids(index, data_dir, bright_tiles, min_tiles=floor)
         print(
-            f"clean solid-bright pool: {int(bright_info['tiles'])} tiles / {int(bright_info['views'])} views "
-            f"(mean luma {bright_info['luma']:.1f}, green cast {bright_info['cast_excess']:.2f}); "
-            f"{int(bright_info['dropped_views'])} views dropped",
+            f"clean solid-bright pool: {int(bright_info['tiles'])} tiles / {int(bright_info['views'])} views; "
+            f"luma min/mean/max/std {bright_info['luma_min']:.0f}/{bright_info['luma']:.1f}/"
+            f"{bright_info['luma_max']:.0f}/{bright_info['luma_std']:.1f}; "
+            f"mean green cast {bright_info['cast_excess']:.2f}; {int(bright_info['dropped_views'])} views dropped",
             flush=True,
         )
     matcher = TemporalMatcher(
@@ -303,6 +309,7 @@ def render_clip(
         nprobe=nprobe,
         solid_allowed=solid_allowed,
         solid_hold=solid_hold,
+        bright_local_unique=bright_local_unique,
         **({} if stage2_tiles is None else {"stage2_tiles": stage2_tiles}),
         **({} if stage2_angles is None else {"stage2_angles": stage2_angles}),
         **({} if stage2_shifts is None else {"stage2_shifts": stage2_shifts}),
@@ -474,6 +481,7 @@ def render_clip(
         "grid": grid,
         "solid_hold": solid_hold,
         "bright_tiles": bright_tiles,
+        "bright_local_unique": bright_local_unique,
         "frames": frame_count,
         "binary_match_mean": float(matches.mean()),
         "binary_match_min": float(matches.min()),

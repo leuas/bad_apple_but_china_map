@@ -57,6 +57,42 @@ class EdgeRanking:
     matched: np.ndarray  # (n, 256) 16x16 luminance in [0, 1] of each candidate as displayed
 
 
+class FrameUse:
+    """Which physical tiles the current frame already shows, and where (grid cells are row-major)."""
+
+    def __init__(self, grid: int):
+        self.grid = grid
+        self.used: set[int] = set()  # every tile shown so far this frame
+        self.edge_tiles: set[int] = set()  # tiles shown by edge cells (set once the edge phase ends)
+        self.cell_tile: dict[int, int] = {}
+        self.positions: dict[int, list[int]] = {}
+        self.descriptors: set[int] = set()
+
+    def add(self, cell: int, tile: int, descriptor: int) -> None:
+        self.used.add(tile)
+        self.cell_tile[cell] = tile
+        self.positions.setdefault(tile, []).append(cell)
+        self.descriptors.add(descriptor)
+
+    def neighbor_tiles(self, cell: int) -> set[int]:
+        """Tiles on the (up to 8) cells touching ``cell`` that are already assigned."""
+        row, col = divmod(cell, self.grid)
+        found = set()
+        for d_row in (-1, 0, 1):
+            for d_col in (-1, 0, 1):
+                r, c = row + d_row, col + d_col
+                if (d_row or d_col) and 0 <= r < self.grid and 0 <= c < self.grid:
+                    tile = self.cell_tile.get(r * self.grid + c)
+                    if tile is not None:
+                        found.add(tile)
+        return found
+
+    def nearest_distance(self, tile: int, cell: int) -> int:
+        """Chebyshev distance from ``cell`` to the nearest cell already showing ``tile``."""
+        row, col = divmod(cell, self.grid)
+        return min(max(abs(row - p // self.grid), abs(col - p % self.grid)) for p in self.positions[tile])
+
+
 class Mapped:
     """Read-only view that expands a per-base-view array to per-descriptor lookups."""
 
@@ -242,6 +278,7 @@ class TemporalMatcher:
         nprobe: int | None = None,
         solid_allowed: np.ndarray | None = None,
         solid_hold: int = 0,
+        bright_local_unique: bool = False,
     ):
         """``solid_top_k=0`` lets a solid cell draw from every distinct solid tile.
 
@@ -251,6 +288,9 @@ class TemporalMatcher:
         removes solid tiles from consideration. ``solid_hold=N`` keeps a solid cell's tile for
         up to N frames while it stays the same kind of solid (dark or bright), with cells
         refreshing in turn (``(frame + cell) % N == 0``) so only about 1/N of them change per frame.
+        ``bright_local_unique`` relaxes per-frame uniqueness for bright solid cells only: a tile may
+        repeat in the frame unless an edge cell shows it or a touching (8-neighbour) cell does;
+        repeats prefer tiles shown the fewest times, farthest away, and a different view.
         """
         if solid_top_k < 0 or edge_top_k < 1:
             raise ValueError("solid_top_k cannot be negative and edge_top_k must be at least 1")
@@ -275,6 +315,7 @@ class TemporalMatcher:
         self.cells = cells
         self.solid_allowed = solid_allowed
         self.solid_hold = solid_hold
+        self.bright_local_unique = bright_local_unique
         self.stage2_slots = np.asarray([FINE_ANGLES.index(a) for a in angles], dtype=np.int64)
         self.stage2_shifts = tuple(int(shift) for shift in stage2_shifts)
         if nprobe is not None and getattr(index.edge_index, "nprobe", None) is not None:
@@ -444,13 +485,36 @@ class TemporalMatcher:
 
     # -- matching -------------------------------------------------------------------
 
+    def _local_bright_penalty(self, cell: int, ids: np.ndarray, physical: np.ndarray, frame: FrameUse) -> np.ndarray:
+        """Cost added to a bright solid cell's candidates under local (non-adjacent) uniqueness.
+
+        Blocked outright: tiles an edge cell shows, then tiles on a touching cell. Otherwise a tile
+        costs more the more often the frame already shows it, a little more the closer that is,
+        and more again if the very same view is already on screen.
+        """
+        neighbors = frame.neighbor_tiles(cell)
+        penalty = np.zeros(len(ids), dtype=np.float32)
+        span = max(frame.grid - 1, 1)
+        for position, tile in enumerate(physical.tolist()):
+            if tile in frame.edge_tiles:
+                penalty[position] += 1000.0
+            if tile in neighbors:
+                penalty[position] += 500.0
+            if tile in frame.positions:
+                penalty[position] += float(len(frame.positions[tile]))
+                penalty[position] += 0.04 * (span - frame.nearest_distance(tile, cell)) / span
+            if int(ids[position]) in frame.descriptors:
+                penalty[position] += 0.3
+        return penalty
+
     def _held_solids(
-        self, queries: np.ndarray, solid_cells: np.ndarray, frame_number: int, used_this_frame: set[int]
+        self, solid_cells: np.ndarray, frame_number: int, frame: FrameUse, is_bright: np.ndarray
     ) -> dict[int, int]:
         """Solid cells that keep last frame's tile (``solid_hold``), claiming those tiles first.
 
-        A cell holds while it is still the same kind of solid and its tile is free: tiles
-        taken by this frame's edge cells (or by another held cell) force a normal re-pick.
+        A cell holds while it is still the same kind of solid and its tile is allowed: tiles
+        taken by this frame's edge cells (or by another held cell; for bright cells under local
+        uniqueness only an edge cell or a touching cell blocks) force a normal re-pick.
         Cell ``c`` refreshes on frames where ``(frame + c) % solid_hold == 0``, so the
         refreshes are spread out rather than strobing together.
         """
@@ -458,21 +522,22 @@ class TemporalMatcher:
         if not self.solid_hold:
             return held
         index = self.index
-        low, high = self.target_range
-        bright = ((queries * 255.0 - low) / (high - low)).mean(axis=1) >= 0.5
         for cell in solid_cells.tolist():
             previous = int(self.previous[cell])
             if previous < 0 or self.previous_edge[cell] or (frame_number + cell) % self.solid_hold == 0:
                 continue
-            if index.tile_classes[previous] != ("solid_bright" if bright[cell] else "solid_dark"):
+            if index.tile_classes[previous] != ("solid_bright" if is_bright[cell] else "solid_dark"):
                 continue
             if self.solid_allowed is not None and not self.solid_allowed[previous]:
                 continue
             tile = int(index.physical_indices[previous])
-            if tile in used_this_frame:
+            if self.bright_local_unique and is_bright[cell]:
+                if tile in frame.edge_tiles or tile in frame.neighbor_tiles(cell):
+                    continue
+            elif tile in frame.used:
                 continue
             held[cell] = previous
-            used_this_frame.add(tile)
+            frame.add(cell, tile, previous)
         return held
 
     def match(self, queries: np.ndarray, frame_number: int, fine_targets: np.ndarray | None = None) -> MatchResult:
@@ -486,7 +551,8 @@ class TemporalMatcher:
         shifts = np.zeros((cells, 2), dtype=np.int8)
         fine = np.zeros(cells, dtype=np.bool_)
         matched_cells = np.zeros((cells, 256), dtype=np.float32)
-        used_this_frame: set[int] = set()
+        frame = FrameUse(int(round(cells**0.5)))
+        used_this_frame = frame.used
 
         # Edge cells first: rank each cell's distinct tiles, then give the hardest cells
         # (highest best loss) first pick, so no physical tile repeats within the frame.
@@ -523,12 +589,15 @@ class TemporalMatcher:
             shifts[cell] = ranking.shifts[pick]
             fine[cell] = ranking.patches is not None
             self._record(cell, picked, True, frame_number)
-            used_this_frame.add(int(ranking.physical[pick]))
+            frame.add(cell, int(ranking.physical[pick]), picked)
 
         # Solid cells: Top-K distinct tiles with cooldown, hysteresis, and a maximum hold.
         # Tiles already taken this frame (by any cell) are penalised out of contention.
+        frame.edge_tiles = set(frame.used)
+        low, high = self.target_range
+        is_bright = ((queries * 255.0 - low) / (high - low)).mean(axis=1) >= 0.5
         solid_cells = np.flatnonzero(~edge_cells)
-        held = self._held_solids(queries, solid_cells, frame_number, used_this_frame)
+        held = self._held_solids(solid_cells, frame_number, frame, is_bright)
         searched = np.asarray([cell for cell in solid_cells.tolist() if cell not in held], dtype=np.int64)
         found: dict[int, tuple[np.ndarray, np.ndarray]] = {}
         if len(searched):
@@ -537,6 +606,7 @@ class TemporalMatcher:
             for offset, cell in enumerate(searched):
                 found[int(cell)] = (distances[offset], candidates[offset])
         for cell in solid_cells.tolist():
+            local = self.bright_local_unique and bool(is_bright[cell])
             if cell in held:
                 selected[cell] = held[cell]
                 matched_cells[cell] = index.features_of(held[cell])[0]
@@ -551,7 +621,7 @@ class TemporalMatcher:
                 if self.solid_allowed is not None and not self.solid_allowed[candidate]:
                     continue
                 physical_candidate = int(index.physical_indices[candidate])
-                if physical_candidate in seen_physical:
+                if physical_candidate in seen_physical and not local:
                     continue
                 seen_physical.add(physical_candidate)
                 unique_positions.append(position)
@@ -582,7 +652,9 @@ class TemporalMatcher:
                 # Recent-use cooldown prevents global repetition, but must not fight the
                 # same cell's hysteresis on every consecutive frame.
                 cooldown = np.where(ids == previous, 0.0, cooldown)
-            if used_this_frame:
+            if local:
+                cooldown = cooldown + self._local_bright_penalty(cell, ids, physical, frame)
+            elif used_this_frame:
                 cooldown = cooldown + np.isin(physical, list(used_this_frame)).astype(np.float32)
             cost = base + cooldown
             if previous >= 0:
@@ -597,7 +669,7 @@ class TemporalMatcher:
             picked = int(ids[choice])
             selected[cell] = picked
             self._record(cell, picked, False, frame_number)
-            used_this_frame.add(int(index.physical_indices[picked]))
+            frame.add(cell, int(index.physical_indices[picked]), picked)
             matched_cells[cell] = index.features_of(picked)[0]
         grid = int(round(cells**0.5))
         matched = matched_cells.reshape(grid, grid, 16, 16)

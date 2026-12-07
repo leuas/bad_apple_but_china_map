@@ -132,7 +132,14 @@ def make_parser() -> argparse.ArgumentParser:
     )
     render.add_argument(
         "--bright-tiles", type=int, default=None,
-        help="keep only the N cleanest neutral-white physical tiles at runtime (default off; --light: 90)",
+        help="keep only the N cleanest neutral-white physical tiles at runtime (default off; --light: 36)",
+    )
+    render.add_argument(
+        "--bright-local-unique",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="bright solid cells may repeat a tile unless an edge cell or a touching cell shows it "
+        "(default: on under --light when --grid > 4)",
     )
     render.add_argument("--nprobe", type=int, default=None, help="override the IVF probe count")
     render.add_argument("--stage2-tiles", type=int, default=None, help="distinct tiles scored by stage 2")
@@ -227,7 +234,7 @@ def main() -> None:
             args.edge_std_threshold, args.edge_cooldown_scale, args.cooldown_frames,
             args.cooldown_penalty, args.hysteresis_penalty, args.max_hold, args.hybrid_binary_weight,
             args.binary_candidates, args.grid, args.light, args.nprobe, args.stage2_tiles, args.stage2_angles,
-            (0,) if args.no_stage2_shifts else None, args.solid_hold, args.bright_tiles,
+            (0,) if args.no_stage2_shifts else None, args.solid_hold, args.bright_tiles, args.bright_local_unique,
         )
     elif args.command == "prototype":
         download_geojson(args.geojson)

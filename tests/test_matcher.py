@@ -5,7 +5,7 @@ import pytest
 
 from badapple_china import matcher
 from badapple_china.features import BRIGHT, DARK, EDGE, FINE_ANGLES, FINE_EXT, FINE_PAD, LUMINANCE_HIGH, LUMINANCE_LOW, write_feature_bundle
-from badapple_china.matcher import FeatureIndex, TemporalMatcher
+from badapple_china.matcher import FeatureIndex, FrameUse, TemporalMatcher
 
 
 def to_view(value: float) -> int:
@@ -407,16 +407,17 @@ def test_held_tiles_yield_to_edge_cells_class_changes_and_the_allowed_mask(tmp_p
     index = bright_pool(tmp_path, 8)
     matcher_ = TemporalMatcher(index, solid_top_k=0, cells=4, solid_hold=4)
     matcher_.previous[:] = [0, 1, 2, 3]
-    white, black = np.ones((4, 256), dtype=np.float32), np.zeros((4, 256), dtype=np.float32)
+    bright, dark = np.ones(4, dtype=bool), np.zeros(4, dtype=bool)
     cells = np.arange(4)
-    used = {1}  # an edge cell already took cell 1's tile this frame
-    held = matcher_._held_solids(white, cells, 1, used)
+    frame = FrameUse(2)
+    frame.used.add(1)  # an edge cell already took cell 1's tile this frame
+    held = matcher_._held_solids(cells, 1, frame, bright)
     assert held == {0: 0, 2: 2}  # cell 1 yields; cell 3 refreshes on this frame ((1 + 3) % 4 == 0)
-    assert used == {0, 1, 2}  # held tiles are claimed before any other solid cell picks
-    assert matcher_._held_solids(black, cells, 1, set()) == {}  # a white cell turning black cannot hold a white tile
+    assert frame.used == {0, 1, 2}  # held tiles are claimed before any other solid cell picks
+    assert matcher_._held_solids(cells, 1, FrameUse(2), dark) == {}  # a white cell turning black cannot hold a white tile
     masked = TemporalMatcher(index, cells=4, solid_hold=4, solid_allowed=np.arange(index.descriptor_count) != 0)
     masked.previous[:] = [0, 1, 2, 3]
-    assert 0 not in masked._held_solids(white, cells, 1, set())
+    assert 0 not in masked._held_solids(cells, 1, FrameUse(2), bright)
 
 
 def test_solid_allowed_mask_removes_tiles_from_every_cell(tmp_path):
@@ -426,3 +427,104 @@ def test_solid_allowed_mask_removes_tiles_from_every_cell(tmp_path):
     queries = np.ones((16, 256), dtype=np.float32)
     for frame in range(10):
         assert np.all(matcher_.match(queries, frame).indices >= 10)
+
+
+def test_frame_use_tracks_neighbors_and_distance():
+    frame = FrameUse(4)
+    frame.add(5, 7, 70)  # row 1, col 1
+    assert frame.neighbor_tiles(0) == {7} and frame.neighbor_tiles(10) == {7}  # diagonal touches count
+    assert frame.neighbor_tiles(3) == set() and frame.neighbor_tiles(15) == set()
+    assert frame.neighbor_tiles(5) == set()  # a cell is not its own neighbour
+    assert frame.nearest_distance(7, 15) == 2  # Chebyshev: (3,3) to (1,1)
+    frame.add(12, 7, 71)
+    assert frame.nearest_distance(7, 15) == 2  # (3,0) is 3 away, so (1,1) is still the nearest
+
+
+def shared_tile_index(tmp_path, tiles=36):
+    """Every physical tile has a bright solid view AND an edge view, so edge cells can collide with bright ones."""
+    views = np.concatenate([np.full((tiles, 256), to_view(1.0), dtype=np.uint8), np.stack([split_views(0.0, 1.0)] * tiles)])
+    kinds = np.concatenate([np.full(tiles, BRIGHT, dtype=np.uint8), np.full(tiles, EDGE, dtype=np.uint8)])
+    path = tmp_path / "shared.npz"
+    tile_ids = np.concatenate([np.arange(tiles), np.arange(tiles)])
+    write_feature_bundle(
+        path, views, kinds,
+        {
+            "tile_ids": tile_ids, "paths": np.asarray([f"{i}.jpg" for i in tile_ids]), "lons": np.zeros(2 * tiles),
+            "lats": np.zeros(2 * tiles), "provinces": np.asarray(["test"] * (2 * tiles)), "elevations": np.zeros(2 * tiles),
+            "crops": np.zeros(2 * tiles, dtype=np.uint8), "warmth": np.zeros(2 * tiles, dtype=np.float32),
+        },
+        tiles, False,
+    )
+    return FeatureIndex(path)
+
+
+def assert_local_rules(index, result, edge_cells, grid=8):
+    tiles = index.physical_indices[result.indices]
+    edge_tiles = [int(t) for t, e in zip(tiles, edge_cells) if e]
+    assert len(set(edge_tiles)) == len(edge_tiles)  # edge cells stay globally unique
+    bright_tiles = {int(t) for t, e in zip(tiles, edge_cells) if not e}
+    assert not bright_tiles & set(edge_tiles)  # and no bright cell reuses an edge cell's tile
+    for cell in range(grid * grid):
+        row, col = divmod(cell, grid)
+        for d_row in (-1, 0, 1):
+            for d_col in (-1, 0, 1):
+                r, c = row + d_row, col + d_col
+                if (d_row or d_col) and 0 <= r < grid and 0 <= c < grid:
+                    assert tiles[cell] != tiles[r * grid + c], (cell, r * grid + c)  # no 8-neighbour repeats
+
+
+def test_sixty_four_white_cells_reuse_tiles_only_when_they_do_not_touch(tmp_path):
+    index = shared_tile_index(tmp_path, tiles=36)
+    matcher_ = TemporalMatcher(index, solid_top_k=0, cells=64, bright_local_unique=True, seed=1)
+    white = np.ones((64, 256), dtype=np.float32)
+    no_edges = np.zeros(64, dtype=bool)
+    for frame in range(20):
+        result = matcher_.match(white, frame)
+        assert_local_rules(index, result, no_edges)
+        shown = index.physical_indices[result.indices]
+        assert len(set(shown.tolist())) < 64  # with 36 tiles, repeats are unavoidable and allowed
+    strict = TemporalMatcher(index, solid_top_k=0, cells=64, seed=1)
+    assert len(set(index.physical_indices[strict.match(white, 0).indices].tolist())) == 36  # global rule is off by default
+
+
+def test_local_uniqueness_keeps_edge_cells_strict_and_bright_tiles_off_them(tmp_path):
+    index = shared_tile_index(tmp_path, tiles=36)
+    queries = np.ones((64, 256), dtype=np.float32)
+    edge_cells = np.zeros(64, dtype=bool)
+    edge_cells[[0, 9, 18, 27, 36, 45, 54, 63, 7, 14, 21]] = True
+    queries[edge_cells] = split_views(0.0, 1.0).astype(np.float32) / 255.0
+    for hold in (0, 4):
+        matcher_ = TemporalMatcher(index, solid_top_k=0, cells=64, bright_local_unique=True, solid_hold=hold, seed=2)
+        for frame in range(24):
+            result = matcher_.match(queries, frame)
+            assert np.array_equal(result.edge_cells, edge_cells)
+            assert_local_rules(index, result, edge_cells)
+
+
+def test_reused_tiles_prefer_a_different_view_and_the_farthest_cell(tmp_path):
+    # Three tiles, two bright views each: with 16 white cells repeats happen, and a repeat should
+    # use the tile's other view while the first view is still on screen.
+    views = np.full((6, 256), to_view(1.0), dtype=np.uint8)
+    views[1::2] = to_view(0.98)  # a visibly different second view per tile
+    tile_ids = np.asarray([0, 0, 1, 1, 2, 2])
+    path = tmp_path / "views.npz"
+    write_feature_bundle(
+        path, views, np.full(6, BRIGHT, dtype=np.uint8),
+        {
+            "tile_ids": tile_ids, "paths": np.asarray([f"{i}.jpg" for i in tile_ids]), "lons": np.zeros(6),
+            "lats": np.zeros(6), "provinces": np.asarray(["test"] * 6), "elevations": np.zeros(6),
+            "crops": np.zeros(6, dtype=np.uint8), "warmth": np.zeros(6, dtype=np.float32),
+        },
+        3, False,
+    )
+    index = FeatureIndex(path)
+    result = TemporalMatcher(index, solid_top_k=0, cells=16, bright_local_unique=True, seed=3).match(
+        np.ones((16, 256), dtype=np.float32), 0
+    )
+    tiles, descriptors = index.physical_indices[result.indices], result.indices
+    first_use = {}
+    for cell, (tile, descriptor) in enumerate(zip(tiles.tolist(), descriptors.tolist())):
+        if tile in first_use and first_use[tile] == descriptor:
+            # the same view repeating is only acceptable once both of the tile's views are on screen
+            assert len({d for t, d in zip(tiles.tolist(), descriptors.tolist()) if t == tile}) == 2
+        first_use.setdefault(tile, descriptor)

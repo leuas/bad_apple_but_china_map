@@ -11,8 +11,8 @@ from PIL import Image
 from .features import crop_box
 from .matcher import FeatureIndex
 
-BRIGHT_TARGET_LUMA = 212.0  # centre of the 205-220 band the clean pool should sit in
-CAST_WEIGHT = 3.0  # luma points charged per unit of green cast above the allowed amount
+BRIGHT_TARGET_LUMA = 215.0  # centre of the 205-225 band the clean pool should sit in
+CAST_WEIGHT = 6.0  # luma points charged per unit of green cast above the allowed amount
 GREEN_OVER_BLUE_RED = 3.0  # allowed mean(G) - max(mean(R), mean(B))
 GREEN_OVER_RED = 6.0  # allowed mean(G) - mean(R)
 
@@ -71,7 +71,7 @@ def select_bright_solids(
     allowed = np.ones(index.descriptor_count, dtype=np.bool_)
     descriptors, luma, excess = bright_view_scores(index, data_dir)
     if len(descriptors) == 0:
-        return allowed, {"tiles": 0, "views": 0, "luma": 0.0}
+        return allowed, {"tiles": 0, "views": 0, "luma": 0.0, "luma_min": 0.0, "luma_max": 0.0, "luma_std": 0.0, "cast_excess": 0.0, "dropped_views": 0}
     score = np.abs(luma - target) + cast_weight * excess
     physical = index.physical_indices[descriptors]
     wanted = max(max_tiles, min_tiles)
@@ -89,6 +89,9 @@ def select_bright_solids(
         "tiles": float(len(set(physical[keep].tolist()))),
         "views": float(keep.sum()),
         "luma": float(luma[keep].mean()),
+        "luma_min": float(luma[keep].min()),
+        "luma_max": float(luma[keep].max()),
+        "luma_std": float(luma[keep].std()),
         "cast_excess": float(excess[keep].mean()),
         "dropped_views": float((~keep).sum()),
     }
