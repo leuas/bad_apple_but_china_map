@@ -15,6 +15,7 @@ from pyproj import Transformer
 from .features import TARGET_HIGH, TARGET_LOW, crop_box, fine_image
 from .geo import haversine_km
 from .matcher import BINARY_CANDIDATES, HYBRID_BINARY_WEIGHT, FeatureIndex, TemporalMatcher
+from .solids import select_bright_solids
 
 WIDTH, HEIGHT, FPS = 1920, 1080, 30
 GRID_PIXELS = 1024  # the square tile area on the left panel (28 px margin)
@@ -29,6 +30,8 @@ LIGHT_SETTINGS = {
     "stage2_tiles": 16,
     "stage2_angles": (-30.0, -15.0, 0.0, 15.0, 30.0),
     "stage2_shifts": (0,),
+    "solid_hold": 4,  # frames a solid cell keeps its tile (staggered across cells)
+    "bright_tiles": 90,  # cleanest neutral-white physical tiles kept at runtime
 }
 
 ORANGE = (255, 126, 28)
@@ -247,6 +250,8 @@ def render_clip(
     stage2_tiles: int | None = None,
     stage2_angles: tuple[float, ...] | None = None,
     stage2_shifts: tuple[int, ...] | None = None,
+    solid_hold: int | None = None,
+    bright_tiles: int | None = None,
 ) -> Path:
     if end_frame <= start_frame:
         raise ValueError("end_frame must be greater than start_frame")
@@ -261,6 +266,9 @@ def render_clip(
         stage2_tiles = light_settings["stage2_tiles"] if stage2_tiles is None else stage2_tiles
         stage2_angles = light_settings["stage2_angles"] if stage2_angles is None else stage2_angles
         stage2_shifts = light_settings["stage2_shifts"] if stage2_shifts is None else stage2_shifts
+        solid_hold = light_settings["solid_hold"] if solid_hold is None else solid_hold
+        bright_tiles = light_settings["bright_tiles"] if bright_tiles is None else bright_tiles
+    solid_hold, bright_tiles = solid_hold or 0, bright_tiles or 0
     cells = grid * grid
     cell_px = GRID_PIXELS // grid
     frame_count = end_frame - start_frame
@@ -268,6 +276,15 @@ def render_clip(
     duration = frame_count / FPS
     started = time.monotonic()
     index = FeatureIndex(feature_path)
+    solid_allowed = None
+    if bright_tiles:
+        solid_allowed, bright_info = select_bright_solids(index, data_dir, bright_tiles, min_tiles=cells + 16)
+        print(
+            f"clean solid-bright pool: {int(bright_info['tiles'])} tiles / {int(bright_info['views'])} views "
+            f"(mean luma {bright_info['luma']:.1f}, green cast {bright_info['cast_excess']:.2f}); "
+            f"{int(bright_info['dropped_views'])} views dropped",
+            flush=True,
+        )
     matcher = TemporalMatcher(
         index,
         solid_top_k=solid_top_k,
@@ -284,6 +301,8 @@ def render_clip(
         binary_candidates=binary_candidates,
         cells=cells,
         nprobe=nprobe,
+        solid_allowed=solid_allowed,
+        solid_hold=solid_hold,
         **({} if stage2_tiles is None else {"stage2_tiles": stage2_tiles}),
         **({} if stage2_angles is None else {"stage2_angles": stage2_angles}),
         **({} if stage2_shifts is None else {"stage2_shifts": stage2_shifts}),
@@ -453,6 +472,8 @@ def render_clip(
     matches = np.asarray(frame_matches)
     summary = {
         "grid": grid,
+        "solid_hold": solid_hold,
+        "bright_tiles": bright_tiles,
         "frames": frame_count,
         "binary_match_mean": float(matches.mean()),
         "binary_match_min": float(matches.min()),

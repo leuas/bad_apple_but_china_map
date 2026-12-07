@@ -240,12 +240,17 @@ class TemporalMatcher:
         stage2_angles: tuple[float, ...] | None = None,
         stage2_shifts: tuple[int, ...] = FINE_SHIFTS,
         nprobe: int | None = None,
+        solid_allowed: np.ndarray | None = None,
+        solid_hold: int = 0,
     ):
         """``solid_top_k=0`` lets a solid cell draw from every distinct solid tile.
 
         ``cells`` is ``grid * grid``. ``stage2_angles``/``stage2_shifts`` restrict the stage-2
         search (default: all fine angles and shifts); ``nprobe`` overrides the IVF probe count
-        on the shared index.
+        on the shared index. ``solid_allowed`` is an optional boolean mask over descriptor ids that
+        removes solid tiles from consideration. ``solid_hold=N`` keeps a solid cell's tile for
+        up to N frames while it stays the same kind of solid (dark or bright), with cells
+        refreshing in turn (``(frame + cell) % N == 0``) so only about 1/N of them change per frame.
         """
         if solid_top_k < 0 or edge_top_k < 1:
             raise ValueError("solid_top_k cannot be negative and edge_top_k must be at least 1")
@@ -258,6 +263,8 @@ class TemporalMatcher:
             raise ValueError(f"stage2_shifts must be non-empty with |shift| <= {FINE_PAD}")
         if cells < 1:
             raise ValueError("cells must be at least 1")
+        if solid_hold < 0:
+            raise ValueError("solid_hold cannot be negative")
         if edge_candidates < edge_top_k:
             raise ValueError("edge_candidates must be at least edge_top_k")
         if edge_std_threshold < 0.0:
@@ -266,6 +273,8 @@ class TemporalMatcher:
             raise ValueError("edge_cooldown_scale cannot be negative")
         self.index = index
         self.cells = cells
+        self.solid_allowed = solid_allowed
+        self.solid_hold = solid_hold
         self.stage2_slots = np.asarray([FINE_ANGLES.index(a) for a in angles], dtype=np.int64)
         self.stage2_shifts = tuple(int(shift) for shift in stage2_shifts)
         if nprobe is not None and getattr(index.edge_index, "nprobe", None) is not None:
@@ -435,6 +444,37 @@ class TemporalMatcher:
 
     # -- matching -------------------------------------------------------------------
 
+    def _held_solids(
+        self, queries: np.ndarray, solid_cells: np.ndarray, frame_number: int, used_this_frame: set[int]
+    ) -> dict[int, int]:
+        """Solid cells that keep last frame's tile (``solid_hold``), claiming those tiles first.
+
+        A cell holds while it is still the same kind of solid and its tile is free: tiles
+        taken by this frame's edge cells (or by another held cell) force a normal re-pick.
+        Cell ``c`` refreshes on frames where ``(frame + c) % solid_hold == 0``, so the
+        refreshes are spread out rather than strobing together.
+        """
+        held: dict[int, int] = {}
+        if not self.solid_hold:
+            return held
+        index = self.index
+        low, high = self.target_range
+        bright = ((queries * 255.0 - low) / (high - low)).mean(axis=1) >= 0.5
+        for cell in solid_cells.tolist():
+            previous = int(self.previous[cell])
+            if previous < 0 or self.previous_edge[cell] or (frame_number + cell) % self.solid_hold == 0:
+                continue
+            if index.tile_classes[previous] != ("solid_bright" if bright[cell] else "solid_dark"):
+                continue
+            if self.solid_allowed is not None and not self.solid_allowed[previous]:
+                continue
+            tile = int(index.physical_indices[previous])
+            if tile in used_this_frame:
+                continue
+            held[cell] = previous
+            used_this_frame.add(tile)
+        return held
+
     def match(self, queries: np.ndarray, frame_number: int, fine_targets: np.ndarray | None = None) -> MatchResult:
         cells = self.cells
         if queries.shape != (cells, 256):
@@ -488,18 +528,27 @@ class TemporalMatcher:
         # Solid cells: Top-K distinct tiles with cooldown, hysteresis, and a maximum hold.
         # Tiles already taken this frame (by any cell) are penalised out of contention.
         solid_cells = np.flatnonzero(~edge_cells)
+        held = self._held_solids(queries, solid_cells, frame_number, used_this_frame)
+        searched = np.asarray([cell for cell in solid_cells.tolist() if cell not in held], dtype=np.int64)
         found: dict[int, tuple[np.ndarray, np.ndarray]] = {}
-        if len(solid_cells):
+        if len(searched):
             search_k = min(self.solid_top_k * index.solid_max_variants, max(MAX_SOLID_SEARCH_K, index.solid_count))
-            distances, candidates = index.search_solid(queries[solid_cells], search_k)
-            for offset, cell in enumerate(solid_cells):
+            distances, candidates = index.search_solid(queries[searched], search_k)
+            for offset, cell in enumerate(searched):
                 found[int(cell)] = (distances[offset], candidates[offset])
         for cell in solid_cells.tolist():
+            if cell in held:
+                selected[cell] = held[cell]
+                matched_cells[cell] = index.features_of(held[cell])[0]
+                self._record(cell, held[cell], False, frame_number)
+                continue
             cell_distances, cell_candidates = found[cell]
             unique_positions: list[int] = []
             seen_physical: set[int] = set()
             for position, candidate in enumerate(cell_candidates):
                 if candidate < 0:
+                    continue
+                if self.solid_allowed is not None and not self.solid_allowed[candidate]:
                     continue
                 physical_candidate = int(index.physical_indices[candidate])
                 if physical_candidate in seen_physical:

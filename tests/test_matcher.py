@@ -4,7 +4,7 @@ import numpy as np
 import pytest
 
 from badapple_china import matcher
-from badapple_china.features import DARK, EDGE, FINE_ANGLES, FINE_EXT, FINE_PAD, LUMINANCE_HIGH, LUMINANCE_LOW, write_feature_bundle
+from badapple_china.features import BRIGHT, DARK, EDGE, FINE_ANGLES, FINE_EXT, FINE_PAD, LUMINANCE_HIGH, LUMINANCE_LOW, write_feature_bundle
 from badapple_china.matcher import FeatureIndex, TemporalMatcher
 
 
@@ -373,3 +373,56 @@ def test_stage2_options_are_validated(tmp_path):
     for bad in ({"stage2_angles": (10.0,)}, {"stage2_angles": ()}, {"stage2_shifts": (3,)}, {"cells": 0}):
         with pytest.raises(ValueError):
             TemporalMatcher(index, **bad)
+
+
+def bright_pool(tmp_path, count=90):
+    views = np.full((count, 256), to_view(1.0), dtype=np.uint8)
+    return write_index(tmp_path / "bright.npz", views, np.full(count, BRIGHT, dtype=np.uint8))
+
+
+def test_solid_hold_staggers_refreshes_and_keeps_tiles_distinct(tmp_path):
+    index = bright_pool(tmp_path)
+    matcher_ = TemporalMatcher(index, solid_top_k=0, cells=16, solid_hold=4, seed=3)
+    queries = np.ones((16, 256), dtype=np.float32)
+    previous = matcher_.match(queries, 0).indices
+    changes = []
+    for frame in range(1, 41):
+        chosen = matcher_.match(queries, frame).indices
+        assert len(set(index.physical_indices[chosen].tolist())) == 16
+        changed = np.flatnonzero(chosen != previous)
+        assert all((frame + cell) % 4 == 0 for cell in changed)  # only a cell's own refresh frame can change it
+        changes.append(len(changed))
+        previous = chosen
+    assert max(changes) <= 4  # about a quarter of the cells at most, never all of them at once
+
+
+def test_solid_hold_defaults_off_and_rejects_negatives(tmp_path):
+    index = bright_pool(tmp_path, 20)
+    assert TemporalMatcher(index).solid_hold == 0
+    with pytest.raises(ValueError):
+        TemporalMatcher(index, solid_hold=-1)
+
+
+def test_held_tiles_yield_to_edge_cells_class_changes_and_the_allowed_mask(tmp_path):
+    index = bright_pool(tmp_path, 8)
+    matcher_ = TemporalMatcher(index, solid_top_k=0, cells=4, solid_hold=4)
+    matcher_.previous[:] = [0, 1, 2, 3]
+    white, black = np.ones((4, 256), dtype=np.float32), np.zeros((4, 256), dtype=np.float32)
+    cells = np.arange(4)
+    used = {1}  # an edge cell already took cell 1's tile this frame
+    held = matcher_._held_solids(white, cells, 1, used)
+    assert held == {0: 0, 2: 2}  # cell 1 yields; cell 3 refreshes on this frame ((1 + 3) % 4 == 0)
+    assert used == {0, 1, 2}  # held tiles are claimed before any other solid cell picks
+    assert matcher_._held_solids(black, cells, 1, set()) == {}  # a white cell turning black cannot hold a white tile
+    masked = TemporalMatcher(index, cells=4, solid_hold=4, solid_allowed=np.arange(index.descriptor_count) != 0)
+    masked.previous[:] = [0, 1, 2, 3]
+    assert 0 not in masked._held_solids(white, cells, 1, set())
+
+
+def test_solid_allowed_mask_removes_tiles_from_every_cell(tmp_path):
+    index = bright_pool(tmp_path, 30)
+    allowed = np.arange(index.descriptor_count) >= 10
+    matcher_ = TemporalMatcher(index, solid_top_k=0, cells=16, solid_allowed=allowed)
+    queries = np.ones((16, 256), dtype=np.float32)
+    for frame in range(10):
+        assert np.all(matcher_.match(queries, frame).indices >= 10)

@@ -127,6 +127,13 @@ def make_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="lighter stage 2 for big grids: all solid tiles, Top-64 shortlist, nprobe 48, 16 tiles x 5 angles, no shifts",
     )
+    render.add_argument(
+        "--solid-hold", type=int, default=None, help="frames a solid cell keeps its tile, staggered by cell (default 0; --light: 4)"
+    )
+    render.add_argument(
+        "--bright-tiles", type=int, default=None,
+        help="keep only the N cleanest neutral-white physical tiles at runtime (default off; --light: 90)",
+    )
     render.add_argument("--nprobe", type=int, default=None, help="override the IVF probe count")
     render.add_argument("--stage2-tiles", type=int, default=None, help="distinct tiles scored by stage 2")
     render.add_argument(
@@ -220,7 +227,7 @@ def main() -> None:
             args.edge_std_threshold, args.edge_cooldown_scale, args.cooldown_frames,
             args.cooldown_penalty, args.hysteresis_penalty, args.max_hold, args.hybrid_binary_weight,
             args.binary_candidates, args.grid, args.light, args.nprobe, args.stage2_tiles, args.stage2_angles,
-            (0,) if args.no_stage2_shifts else None,
+            (0,) if args.no_stage2_shifts else None, args.solid_hold, args.bright_tiles,
         )
     elif args.command == "prototype":
         download_geojson(args.geojson)
