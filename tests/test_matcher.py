@@ -429,114 +429,131 @@ def test_solid_allowed_mask_removes_tiles_from_every_cell(tmp_path):
         assert np.all(matcher_.match(queries, frame).indices >= 10)
 
 
-def test_frame_use_tracks_neighbors_and_distance():
+class FakeTones:
+    """Stands in for solids.ToneModel: a colour per solid descriptor and one for every edge view."""
+
+    def __init__(self, solid_rgb, edge_rgb):
+        self.solid_rgb = np.asarray(solid_rgb, dtype=np.float32)
+        self.edge_rgb = np.asarray(edge_rgb, dtype=np.float32)
+
+    def bright_pixel_rgb(self, descriptor):
+        return self.edge_rgb
+
+
+def test_frame_use_tracks_neighbors_colours_and_edge_distance():
     frame = FrameUse(4)
-    frame.add(5, 7, 70)  # row 1, col 1
-    assert frame.neighbor_tiles(0) == {7} and frame.neighbor_tiles(10) == {7}  # diagonal touches count
-    assert frame.neighbor_tiles(3) == set() and frame.neighbor_tiles(15) == set()
-    assert frame.neighbor_tiles(5) == set()  # a cell is not its own neighbour
-    assert frame.nearest_distance(7, 15) == 2  # Chebyshev: (3,3) to (1,1)
-    frame.add(12, 7, 71)
-    assert frame.nearest_distance(7, 15) == 2  # (3,0) is 3 away, so (1,1) is still the nearest
+    assert sorted(frame.neighbors(0)) == [1, 4, 5] and len(frame.neighbors(5)) == 8
+    assert frame.neighbor_rgb(5) is None and frame.edge_distance(5) == 4  # nothing placed yet
+    frame.add(0, 9, np.asarray([200.0, 200.0, 200.0]), edge=True)
+    frame.add(2, 8, np.asarray([100.0, 100.0, 100.0]))
+    assert np.allclose(frame.neighbor_rgb(1), [150, 150, 150])  # mean of its placed neighbours (cells 0 and 2)
+    assert np.allclose(frame.neighbor_rgb(1, edge_only=True), [200, 200, 200])
+    assert frame.neighbor_rgb(15) is None
+    assert frame.edge_distance(0) == 0 and frame.edge_distance(5) == 1 and frame.edge_distance(15) == 3
+    assert frame.used == {8, 9}
 
 
-def shared_tile_index(tmp_path, tiles=36):
-    """Every physical tile has a bright solid view AND an edge view, so edge cells can collide with bright ones."""
-    views = np.concatenate([np.full((tiles, 256), to_view(1.0), dtype=np.uint8), np.stack([split_views(0.0, 1.0)] * tiles)])
-    kinds = np.concatenate([np.full(tiles, BRIGHT, dtype=np.uint8), np.full(tiles, EDGE, dtype=np.uint8)])
-    path = tmp_path / "shared.npz"
-    tile_ids = np.concatenate([np.arange(tiles), np.arange(tiles)])
-    write_feature_bundle(
-        path, views, kinds,
-        {
-            "tile_ids": tile_ids, "paths": np.asarray([f"{i}.jpg" for i in tile_ids]), "lons": np.zeros(2 * tiles),
-            "lats": np.zeros(2 * tiles), "provinces": np.asarray(["test"] * (2 * tiles)), "elevations": np.zeros(2 * tiles),
-            "crops": np.zeros(2 * tiles, dtype=np.uint8), "warmth": np.zeros(2 * tiles, dtype=np.float32),
-        },
-        tiles, False,
-    )
-    return FeatureIndex(path)
+def tone_index(tmp_path, tones=24):
+    """Bright solid tiles of identical luma (so only colour can decide) plus one edge tile for cell 0."""
+    views = np.concatenate([np.full((tones, 256), to_view(1.0), dtype=np.uint8), split_views(0.0, 1.0)[None]])
+    kinds = np.concatenate([np.full(tones, BRIGHT, dtype=np.uint8), [EDGE]]).astype(np.uint8)
+    return write_index(tmp_path / "tone.npz", views, kinds, augment_d4=False)
 
 
-def assert_local_rules(index, result, edge_cells, grid=8):
-    tiles = index.physical_indices[result.indices]
-    edge_tiles = [int(t) for t, e in zip(tiles, edge_cells) if e]
-    assert len(set(edge_tiles)) == len(edge_tiles)  # edge cells stay globally unique
-    bright_tiles = {int(t) for t, e in zip(tiles, edge_cells) if not e}
-    assert not bright_tiles & set(edge_tiles)  # and no bright cell reuses an edge cell's tile
-    for cell in range(grid * grid):
-        row, col = divmod(cell, grid)
-        for d_row in (-1, 0, 1):
-            for d_col in (-1, 0, 1):
-                r, c = row + d_row, col + d_col
-                if (d_row or d_col) and 0 <= r < grid and 0 <= c < grid:
-                    assert tiles[cell] != tiles[r * grid + c], (cell, r * grid + c)  # no 8-neighbour repeats
+def split_queries(cells=16, edge_cells=(0,)):
+    queries = np.ones((cells, 256), dtype=np.float32)
+    for cell in edge_cells:
+        queries[cell] = split_views(0.0, 1.0).astype(np.float32) / 255.0
+    return queries
 
 
-def test_sixty_four_white_cells_reuse_tiles_only_when_they_do_not_touch(tmp_path):
-    index = shared_tile_index(tmp_path, tiles=36)
-    matcher_ = TemporalMatcher(index, solid_top_k=0, cells=64, bright_local_unique=True, seed=1)
-    white = np.ones((64, 256), dtype=np.float32)
-    no_edges = np.zeros(64, dtype=bool)
-    for frame in range(20):
-        result = matcher_.match(white, frame)
-        assert_local_rules(index, result, no_edges)
-        shown = index.physical_indices[result.indices]
-        assert len(set(shown.tolist())) < 64  # with 36 tiles, repeats are unavoidable and allowed
-    strict = TemporalMatcher(index, solid_top_k=0, cells=64, seed=1)
-    assert len(set(index.physical_indices[strict.match(white, 0).indices].tolist())) == 36  # global rule is off by default
+def test_bright_cells_take_the_tone_of_their_placed_neighbours(tmp_path):
+    index = tone_index(tmp_path)
+    # Tile k drifts from cool white (k=0) to cream (k=23); the edge tile's bright side is cream-ish.
+    solid_rgb = [(200.0 + k, 205.0 + k * 0.5, 215.0 - 2.0 * k) for k in range(24)]
+    edge_rgb = (222.0, 216.0, 170.0)
+    tones = FakeTones(solid_rgb, edge_rgb)
+    matcher_ = TemporalMatcher(index, solid_top_k=0, cells=16, tones=tones, tone_weight=0.5, seed=1)
+    result = matcher_.match(split_queries(), 0)
+    assert result.edge_cells.tolist() == [True] + [False] * 15
+    chosen = [int(index.tile_ids[i]) for i in result.indices]
+    assert len(set(chosen)) == 16  # strict global uniqueness is unchanged
+    first = int(np.argmin(np.linalg.norm(np.asarray(solid_rgb) - edge_rgb, axis=1)))
+    assert chosen[1] == first  # the first cell placed beside the edge takes the closest tone
+    pairs = [(a, b) for a in range(1, 16) for b in range(a + 1, 16) if b - a == 4 or (b - a == 1 and b % 4)]  # 4-neighbours
+
+    def mean_jump(tiles):
+        return float(np.mean([np.linalg.norm(np.asarray(solid_rgb[tiles[a]]) - solid_rgb[tiles[b]]) for a, b in pairs]))
+
+    plain = TemporalMatcher(index, solid_top_k=0, cells=16, seed=1).match(split_queries(), 0)
+    plain_tiles = [int(index.tile_ids[i]) for i in plain.indices]
+    assert mean_jump(chosen) < mean_jump(plain_tiles)  # neighbouring bright cells end up closer in colour
 
 
-def test_local_uniqueness_keeps_edge_cells_strict_and_bright_tiles_off_them(tmp_path):
-    index = shared_tile_index(tmp_path, tiles=36)
-    queries = np.ones((64, 256), dtype=np.float32)
-    edge_cells = np.zeros(64, dtype=bool)
-    edge_cells[[0, 9, 18, 27, 36, 45, 54, 63, 7, 14, 21]] = True
-    queries[edge_cells] = split_views(0.0, 1.0).astype(np.float32) / 255.0
-    for hold in (0, 4):
-        matcher_ = TemporalMatcher(index, solid_top_k=0, cells=64, bright_local_unique=True, solid_hold=hold, seed=2)
-        for frame in range(24):
-            result = matcher_.match(queries, frame)
-            assert np.array_equal(result.edge_cells, edge_cells)
-            assert_local_rules(index, result, edge_cells)
+def test_tone_matching_places_cells_outward_from_the_edge(tmp_path):
+    index = tone_index(tmp_path)
+    tones = FakeTones([(200.0, 205.0, 210.0)] * 24, (200.0, 205.0, 210.0))
+    matcher_ = TemporalMatcher(index, solid_top_k=0, cells=16, tones=tones, seed=1)
+    order = []
+    original = matcher_._record
+    matcher_._record = lambda cell, picked, is_edge, frame: (order.append(cell), original(cell, picked, is_edge, frame))[1]
+    matcher_.match(split_queries(edge_cells=(5,)), 0)
+    frame = FrameUse(4)
+    frame.edge_cells.add(5)
+    solid_order = [c for c in order if c != 5]
+    assert [frame.edge_distance(c) for c in solid_order] == sorted(frame.edge_distance(c) for c in solid_order)
 
 
-def test_reused_tiles_prefer_a_different_view_and_the_farthest_cell(tmp_path):
-    # Three tiles, two bright views each: with 16 white cells repeats happen, and a repeat should
-    # use the tile's other view while the first view is still on screen.
-    views = np.full((6, 256), to_view(1.0), dtype=np.uint8)
-    views[1::2] = to_view(0.98)  # a visibly different second view per tile
-    tile_ids = np.asarray([0, 0, 1, 1, 2, 2])
-    path = tmp_path / "views.npz"
-    write_feature_bundle(
-        path, views, np.full(6, BRIGHT, dtype=np.uint8),
-        {
-            "tile_ids": tile_ids, "paths": np.asarray([f"{i}.jpg" for i in tile_ids]), "lons": np.zeros(6),
-            "lats": np.zeros(6), "provinces": np.asarray(["test"] * 6), "elevations": np.zeros(6),
-            "crops": np.zeros(6, dtype=np.uint8), "warmth": np.zeros(6, dtype=np.float32),
-        },
-        3, False,
-    )
-    index = FeatureIndex(path)
-    result = TemporalMatcher(index, solid_top_k=0, cells=16, bright_local_unique=True, seed=3).match(
-        np.ones((16, 256), dtype=np.float32), 0
-    )
-    tiles, descriptors = index.physical_indices[result.indices], result.indices
-    first_use = {}
-    for cell, (tile, descriptor) in enumerate(zip(tiles.tolist(), descriptors.tolist())):
-        if tile in first_use and first_use[tile] == descriptor:
-            # the same view repeating is only acceptable once both of the tile's views are on screen
-            assert len({d for t, d in zip(tiles.tolist(), descriptors.tolist()) if t == tile}) == 2
-        first_use.setdefault(tile, descriptor)
-
-
-def test_local_uniqueness_never_swaps_a_bright_cell_onto_a_dark_tile(tmp_path):
-    # A small bright pool must be reused, not abandoned for the (always available) dark tiles.
-    views = np.concatenate([np.full((12, 256), to_view(1.0)), np.full((100, 256), to_view(0.1))]).astype(np.uint8)
-    kinds = np.concatenate([np.full(12, BRIGHT), np.full(100, DARK)]).astype(np.uint8)
+def test_tone_matched_bright_cells_never_settle_for_dark_tiles(tmp_path):
+    views = np.concatenate([np.full((70, 256), to_view(1.0)), np.full((100, 256), to_view(0.1))]).astype(np.uint8)
+    kinds = np.concatenate([np.full(70, BRIGHT), np.full(100, DARK)]).astype(np.uint8)
     index = write_index(tmp_path / "mixed.npz", views, kinds, augment_d4=False)
-    matcher_ = TemporalMatcher(index, solid_top_k=0, cells=64, bright_local_unique=True, seed=4)
-    for frame in range(10):
+    tones = FakeTones(np.where(np.arange(170)[:, None] < 70, 200.0, np.nan).repeat(3, axis=1), (200.0, 200.0, 200.0))
+    matcher_ = TemporalMatcher(index, solid_top_k=0, cells=64, tones=tones, seed=2)
+    for frame in range(5):
         result = matcher_.match(np.ones((64, 256), dtype=np.float32), frame)
         assert set(index.tile_classes[result.indices]) == {"solid_bright"}
-        assert_local_rules(index, result, np.zeros(64, dtype=bool))
+        assert len(set(index.physical_indices[result.indices].tolist())) == 64
+
+
+def test_held_bright_tile_is_repicked_when_its_colour_clashes_with_an_adjacent_edge_cell(tmp_path):
+    index = tone_index(tmp_path, tones=4)
+    tones = FakeTones([(200, 205, 210), (200, 205, 210), (230, 215, 160), (230, 215, 160)], (205, 205, 205))
+    bright = np.ones(4, dtype=bool)
+
+    def held_with(previous_tile):
+        matcher_ = TemporalMatcher(index, solid_top_k=0, cells=4, solid_hold=4, tones=tones, tone_hold_tolerance=30.0)
+        matcher_.previous[:] = [previous_tile, 0, 0, 0]
+        frame = FrameUse(2)
+        frame.add(1, 99, tones.edge_rgb, edge=True)  # an edge cell now touches cell 0
+        return matcher_._held_solids(np.asarray([0]), 1, frame, bright)
+
+    assert held_with(0) == {0: 0}  # a similar tone stays
+    assert held_with(2) == {}  # a cream tile next to a grey-white edge cell is re-picked
+    untoned = TemporalMatcher(index, solid_top_k=0, cells=4, solid_hold=4)
+    untoned.previous[:] = [2, 0, 0, 0]
+    frame = FrameUse(2)
+    frame.add(1, 99, np.asarray([205.0, 205.0, 205.0]), edge=True)
+    assert untoned._held_solids(np.asarray([0]), 1, frame, bright) == {0: 2}  # without tone matching it holds
+
+
+def test_pure_best_takes_each_cells_lowest_loss_candidate_ignoring_uniqueness(tmp_path):
+    values = [1.0, 0.9, 0.8, 0.7]
+    views = np.stack([np.full(256, to_view(v), dtype=np.uint8) for v in values] * 6)
+    index = write_index(tmp_path / "best.npz", views, np.full(len(views), BRIGHT, dtype=np.uint8), augment_d4=False)
+    queries = np.ones((16, 256), dtype=np.float32)
+    strict = TemporalMatcher(index, solid_top_k=0, cells=16, seed=1).match(queries, 0)
+    assert len(set(index.physical_indices[strict.indices].tolist())) == 16  # the default stays unique
+    best = TemporalMatcher(index, solid_top_k=0, cells=16, pure_best=True, solid_hold=4).match(queries, 0)
+    assert len(set(index.physical_indices[best.indices].tolist())) == 1  # one tile wins every cell
+    assert index.base_views[index.base_of[best.indices[0]]].mean() == to_view(1.0)
+    assert best.mean_absolute_error <= strict.mean_absolute_error
+
+
+def test_pure_best_edges_ignore_uniqueness(tmp_path):
+    exact = (split_target32() * 255).astype(np.uint8)
+    patches = np.stack([np.stack([exact] * len(FINE_ANGLES))] * 6)
+    index = fine_bundle(tmp_path, patches, zero_only=True)
+    queries, fine_targets = fine_queries(split_target32())
+    best = TemporalMatcher(index, pure_best=True).match(queries, 0, fine_targets)
+    assert len(set(index.physical_indices[best.indices].tolist())) == 1  # all sixteen cells pick the same top tile

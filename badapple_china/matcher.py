@@ -29,6 +29,8 @@ BINARY_CANDIDATES = 0
 STAGE2_TILES = 48
 HYBRID_BINARY_WEIGHT = 0.22  # benchmarked 0.08 / 0.15 / 0.22 on 200 stratified frames
 MAX_SOLID_SEARCH_K = 4096
+TONE_WEIGHT = 0.5  # cost per unit of RGB distance / 255 for bright cells next to placed neighbours
+TONE_HOLD_TOLERANCE = 30.0  # RGB distance beyond which a held bright tile is re-picked next to an edge cell
 MIDTONE_RANGE = (0.15, 0.85)
 
 
@@ -58,39 +60,44 @@ class EdgeRanking:
 
 
 class FrameUse:
-    """Which physical tiles the current frame already shows, and where (grid cells are row-major)."""
+    """Which physical tiles the current frame already shows, and the colour of each placed cell."""
 
     def __init__(self, grid: int):
         self.grid = grid
         self.used: set[int] = set()  # every tile shown so far this frame
-        self.edge_tiles: set[int] = set()  # tiles shown by edge cells (set once the edge phase ends)
-        self.cell_tile: dict[int, int] = {}
-        self.positions: dict[int, list[int]] = {}
-        self.descriptors: set[int] = set()
+        self.edge_cells: set[int] = set()
+        self.rgb: dict[int, np.ndarray] = {}  # mean colour of cells placed with a known tone
 
-    def add(self, cell: int, tile: int, descriptor: int) -> None:
+    def add(self, cell: int, tile: int, rgb: np.ndarray | None = None, edge: bool = False) -> None:
         self.used.add(tile)
-        self.cell_tile[cell] = tile
-        self.positions.setdefault(tile, []).append(cell)
-        self.descriptors.add(descriptor)
+        if edge:
+            self.edge_cells.add(cell)
+        if rgb is not None:
+            self.rgb[cell] = rgb
 
-    def neighbor_tiles(self, cell: int) -> set[int]:
-        """Tiles on the (up to 8) cells touching ``cell`` that are already assigned."""
+    def neighbors(self, cell: int) -> list[int]:
+        """The (up to 8) cells touching ``cell``."""
         row, col = divmod(cell, self.grid)
-        found = set()
-        for d_row in (-1, 0, 1):
-            for d_col in (-1, 0, 1):
-                r, c = row + d_row, col + d_col
-                if (d_row or d_col) and 0 <= r < self.grid and 0 <= c < self.grid:
-                    tile = self.cell_tile.get(r * self.grid + c)
-                    if tile is not None:
-                        found.add(tile)
-        return found
+        return [
+            r * self.grid + c
+            for r in range(max(row - 1, 0), min(row + 2, self.grid))
+            for c in range(max(col - 1, 0), min(col + 2, self.grid))
+            if (r, c) != (row, col)
+        ]
 
-    def nearest_distance(self, tile: int, cell: int) -> int:
-        """Chebyshev distance from ``cell`` to the nearest cell already showing ``tile``."""
+    def neighbor_rgb(self, cell: int, edge_only: bool = False) -> np.ndarray | None:
+        """Mean colour of the placed neighbours with a known tone (edge cells only if asked)."""
+        colours = [
+            self.rgb[n] for n in self.neighbors(cell) if n in self.rgb and (not edge_only or n in self.edge_cells)
+        ]
+        return np.mean(colours, axis=0) if colours else None
+
+    def edge_distance(self, cell: int) -> int:
+        """Chebyshev distance to the nearest edge cell (``grid`` when the frame has none)."""
         row, col = divmod(cell, self.grid)
-        return min(max(abs(row - p // self.grid), abs(col - p % self.grid)) for p in self.positions[tile])
+        return min(
+            (max(abs(row - e // self.grid), abs(col - e % self.grid)) for e in self.edge_cells), default=self.grid
+        )
 
 
 class Mapped:
@@ -278,7 +285,10 @@ class TemporalMatcher:
         nprobe: int | None = None,
         solid_allowed: np.ndarray | None = None,
         solid_hold: int = 0,
-        bright_local_unique: bool = False,
+        tones: object | None = None,
+        tone_weight: float = TONE_WEIGHT,
+        tone_hold_tolerance: float = TONE_HOLD_TOLERANCE,
+        pure_best: bool = False,
     ):
         """``solid_top_k=0`` lets a solid cell draw from every distinct solid tile.
 
@@ -288,9 +298,12 @@ class TemporalMatcher:
         removes solid tiles from consideration. ``solid_hold=N`` keeps a solid cell's tile for
         up to N frames while it stays the same kind of solid (dark or bright), with cells
         refreshing in turn (``(frame + cell) % N == 0``) so only about 1/N of them change per frame.
-        ``bright_local_unique`` relaxes per-frame uniqueness for bright solid cells only: a tile may
-        repeat in the frame unless an edge cell shows it or a touching (8-neighbour) cell does;
-        repeats prefer tiles shown the fewest times, farthest away, and a different view.
+        ``tones`` (a ``solids.ToneModel``) turns on tone matching for bright solid cells: they are
+        placed outward from the edge cells, each choosing the unused tile whose mean colour is
+        closest to its already-placed neighbours (cost ``tone_weight * RGB distance / 255``), and a
+        held tile is dropped when it drifts more than ``tone_hold_tolerance`` RGB units from a
+        newly adjacent edge cell. ``pure_best`` is an ablation ceiling: every cell takes its single
+        lowest-loss candidate, with no uniqueness, cooldown, hysteresis or hold.
         """
         if solid_top_k < 0 or edge_top_k < 1:
             raise ValueError("solid_top_k cannot be negative and edge_top_k must be at least 1")
@@ -315,7 +328,12 @@ class TemporalMatcher:
         self.cells = cells
         self.solid_allowed = solid_allowed
         self.solid_hold = solid_hold
-        self.bright_local_unique = bright_local_unique
+        self.tones = tones
+        self.tone_weight = tone_weight
+        self.tone_hold_tolerance = tone_hold_tolerance
+        self.pure_best = pure_best
+        if pure_best:
+            self.solid_hold = 0
         self.stage2_slots = np.asarray([FINE_ANGLES.index(a) for a in angles], dtype=np.int64)
         self.stage2_shifts = tuple(int(shift) for shift in stage2_shifts)
         if nprobe is not None and getattr(index.edge_index, "nprobe", None) is not None:
@@ -326,7 +344,7 @@ class TemporalMatcher:
         self.target_range = target_range
         self.hybrid_binary_weight = hybrid_binary_weight
         self.stage2_tiles = stage2_tiles
-        self.unique_edge_tiles = unique_edge_tiles
+        self.unique_edge_tiles = unique_edge_tiles and not pure_best
         self.binary_candidates = binary_candidates
         self.edge_std_threshold = edge_std_threshold
         self.edge_cooldown_scale = edge_cooldown_scale
@@ -485,43 +503,14 @@ class TemporalMatcher:
 
     # -- matching -------------------------------------------------------------------
 
-    def _local_bright_filter(
-        self, cell: int, ids: np.ndarray, physical: np.ndarray, frame: FrameUse
-    ) -> tuple[np.ndarray, np.ndarray]:
-        """(keep mask, soft cost) for a bright solid cell's candidates under local uniqueness.
-
-        Tiles an edge cell shows, then tiles on a touching cell, are excluded; if that would leave
-        nothing, the touching-cell rule and finally the edge rule are relaxed in turn. Among the rest a
-        tile costs a little more for each time the frame already shows it, a little more the closer
-        the nearest copy is, and more again if the very same view is on screen. The costs stay far
-        below the gap between a bright and a dark tile, so they only ever reorder bright tiles.
-        """
-        neighbors = frame.neighbor_tiles(cell)
-        edge_blocked = np.asarray([tile in frame.edge_tiles for tile in physical.tolist()], dtype=bool)
-        near_blocked = np.asarray([tile in neighbors for tile in physical.tolist()], dtype=bool)
-        keep = ~(edge_blocked | near_blocked)
-        if not keep.any():
-            keep = ~edge_blocked
-        if not keep.any():
-            keep = np.ones(len(ids), dtype=bool)
-        span = max(frame.grid - 1, 1)
-        penalty = np.zeros(len(ids), dtype=np.float32)
-        for position, tile in enumerate(physical.tolist()):
-            if tile in frame.positions:
-                penalty[position] += 0.02 * len(frame.positions[tile])
-                penalty[position] += 0.01 * (span - frame.nearest_distance(tile, cell)) / span
-            if int(ids[position]) in frame.descriptors:
-                penalty[position] += 0.02
-        return keep, penalty
-
     def _held_solids(
         self, solid_cells: np.ndarray, frame_number: int, frame: FrameUse, is_bright: np.ndarray
     ) -> dict[int, int]:
         """Solid cells that keep last frame's tile (``solid_hold``), claiming those tiles first.
 
-        A cell holds while it is still the same kind of solid and its tile is allowed: tiles
-        taken by this frame's edge cells (or by another held cell; for bright cells under local
-        uniqueness only an edge cell or a touching cell blocks) force a normal re-pick.
+        A cell holds while it is still the same kind of solid and its tile is free: tiles taken
+        by this frame's edge cells (or by another held cell) force a normal re-pick, as does a
+        bright tile whose colour clashes with an adjacent edge cell (tone matching only).
         Cell ``c`` refreshes on frames where ``(frame + c) % solid_hold == 0``, so the
         refreshes are spread out rather than strobing together.
         """
@@ -538,13 +527,16 @@ class TemporalMatcher:
             if self.solid_allowed is not None and not self.solid_allowed[previous]:
                 continue
             tile = int(index.physical_indices[previous])
-            if self.bright_local_unique and is_bright[cell]:
-                if tile in frame.edge_tiles or tile in frame.neighbor_tiles(cell):
-                    continue
-            elif tile in frame.used:
+            if tile in frame.used:
                 continue
+            rgb = None
+            if self.tones is not None and is_bright[cell]:
+                rgb = self.tones.solid_rgb[previous]
+                edge_colour = frame.neighbor_rgb(cell, edge_only=True)
+                if edge_colour is not None and np.linalg.norm(rgb - edge_colour) > self.tone_hold_tolerance:
+                    continue  # the held tile clashes with an edge cell that is now beside it
             held[cell] = previous
-            frame.add(cell, tile, previous)
+            frame.add(cell, tile, rgb)
         return held
 
     def match(self, queries: np.ndarray, frame_number: int, fine_targets: np.ndarray | None = None) -> MatchResult:
@@ -596,11 +588,15 @@ class TemporalMatcher:
             shifts[cell] = ranking.shifts[pick]
             fine[cell] = ranking.patches is not None
             self._record(cell, picked, True, frame_number)
-            frame.add(cell, int(ranking.physical[pick]), picked)
+            frame.add(
+                cell,
+                int(ranking.physical[pick]),
+                None if self.tones is None else self.tones.bright_pixel_rgb(picked),
+                edge=True,
+            )
 
         # Solid cells: Top-K distinct tiles with cooldown, hysteresis, and a maximum hold.
         # Tiles already taken this frame (by any cell) are penalised out of contention.
-        frame.edge_tiles = set(frame.used)
         low, high = self.target_range
         is_bright = ((queries * 255.0 - low) / (high - low)).mean(axis=1) >= 0.5
         solid_cells = np.flatnonzero(~edge_cells)
@@ -612,8 +608,11 @@ class TemporalMatcher:
             distances, candidates = index.search_solid(queries[searched], search_k)
             for offset, cell in enumerate(searched):
                 found[int(cell)] = (distances[offset], candidates[offset])
-        for cell in solid_cells.tolist():
-            local = self.bright_local_unique and bool(is_bright[cell])
+        order = solid_cells.tolist()
+        if self.tones is not None:  # outward from the edge cells, so tones spread from the silhouette
+            order.sort(key=lambda c: (frame.edge_distance(c), c))
+        for cell in order:
+            tone_cell = self.tones is not None and bool(is_bright[cell])
             if cell in held:
                 selected[cell] = held[cell]
                 matched_cells[cell] = index.features_of(held[cell])[0]
@@ -627,10 +626,10 @@ class TemporalMatcher:
                     continue
                 if self.solid_allowed is not None and not self.solid_allowed[candidate]:
                     continue
-                if local and index.tile_classes[candidate] != "solid_bright":
-                    continue  # a bright cell under local uniqueness never settles for a dark tile
+                if tone_cell and index.tile_classes[candidate] != "solid_bright":
+                    continue  # a tone-matched bright cell chooses among bright views only
                 physical_candidate = int(index.physical_indices[candidate])
-                if physical_candidate in seen_physical and not local:
+                if physical_candidate in seen_physical and not tone_cell:
                     continue
                 seen_physical.add(physical_candidate)
                 unique_positions.append(position)
@@ -654,22 +653,29 @@ class TemporalMatcher:
                 else:
                     ids = np.append(ids, previous)
                     base = np.append(base, exact)
+            if self.pure_best:
+                picked = int(ids[int(np.argmin(base))])
+                selected[cell] = picked
+                self._record(cell, picked, False, frame_number)
+                frame.add(cell, int(index.physical_indices[picked]))
+                matched_cells[cell] = index.features_of(picked)[0]
+                continue
             physical = index.physical_indices[ids]
-            local_cost = None
-            if local:
-                keep, local_cost = self._local_bright_filter(cell, ids, physical, frame)
-                ids, base, physical, local_cost = ids[keep], base[keep], physical[keep], local_cost[keep]
             age = frame_number - self.last_used[physical]
             cooldown = self.cooldown_penalty * np.exp(-age / self.cooldown_frames)
             if previous >= 0:
                 # Recent-use cooldown prevents global repetition, but must not fight the
                 # same cell's hysteresis on every consecutive frame.
                 cooldown = np.where(ids == previous, 0.0, cooldown)
-            if local:
-                cooldown = cooldown + local_cost
-            elif used_this_frame:
+            if used_this_frame:
                 cooldown = cooldown + np.isin(physical, list(used_this_frame)).astype(np.float32)
             cost = base + cooldown
+            if tone_cell:
+                reference = frame.neighbor_rgb(cell)
+                if reference is not None:
+                    colours = self.tones.solid_rgb[ids]
+                    distance = np.nan_to_num(np.linalg.norm(colours - reference, axis=1), nan=255.0)
+                    cost = cost + self.tone_weight * distance / 255.0
             if previous >= 0:
                 cost = cost + (ids != previous) * self.hysteresis_penalty
                 if self.hold[cell] >= self.max_hold:
@@ -682,7 +688,9 @@ class TemporalMatcher:
             picked = int(ids[choice])
             selected[cell] = picked
             self._record(cell, picked, False, frame_number)
-            frame.add(cell, int(index.physical_indices[picked]), picked)
+            frame.add(
+                cell, int(index.physical_indices[picked]), self.tones.solid_rgb[picked] if tone_cell else None
+            )
             matched_cells[cell] = index.features_of(picked)[0]
         grid = int(round(cells**0.5))
         matched = matched_cells.reshape(grid, grid, 16, 16)

@@ -10,7 +10,7 @@ from badapple_china.catalog import connect
 from badapple_china.features import build_features
 from badapple_china.matcher import MatchResult
 from badapple_china.features import TARGET_HIGH, TARGET_LOW, fine_image
-from badapple_china.render import TileCache, _queries, cell_metrics, render_clip
+from badapple_china.render import TileCache, _queries, cell_metrics, cell_mse, render_clip
 
 pytestmark = pytest.mark.skipif(shutil.which("ffmpeg") is None, reason="ffmpeg is required")
 
@@ -83,6 +83,8 @@ def test_render_clip_smoke(tmp_path, render_env):
     with Image.open(next(samples.glob("*.png"))) as frame:
         assert frame.size == (1920, 1080)
     assert summary["grid"] == 4
+    assert summary["raw_mse_255"] >= 0
+    assert set(summary["by_cell_type"]["edge"]) >= {"binary_match", "raw_mae_255", "raw_mse_255"}
 
 
 def test_render_clip_8x8_light_smoke(tmp_path, render_env):
@@ -96,6 +98,23 @@ def test_render_clip_8x8_light_smoke(tmp_path, render_env):
     assert len(list(samples.glob("*.png"))) == 4
     with Image.open(next(samples.glob("*.png"))) as frame:
         assert frame.size == (1920, 1080)
+
+
+def test_render_clip_8x8_max_accuracy_smoke(tmp_path, render_env):
+    data_dir, features, geojson, source = render_env
+    output = tmp_path / "accurate8.mp4"
+    render_clip(data_dir, features, geojson, source, output, tmp_path / "s8", 0, 3, grid=8, max_accuracy=True)
+    summary = json.loads(output.with_suffix(".summary.json").read_text())
+    assert summary["max_accuracy"] and summary["solid_hold"] == 0 and summary["bright_tiles"] == 0
+    pure = tmp_path / "pure8.mp4"
+    render_clip(data_dir, features, geojson, source, pure, tmp_path / "sp", 0, 3, grid=8, max_accuracy=True, pure_best=True)
+    assert json.loads(pure.with_suffix(".summary.json").read_text())["pure_best"]
+
+
+def test_presets_are_alternatives(tmp_path, render_env):
+    data_dir, features, geojson, source = render_env
+    with pytest.raises(ValueError):
+        render_clip(data_dir, features, geojson, source, tmp_path / "x.mp4", tmp_path / "s", 0, 2, grid=8, light=True, max_accuracy=True)
 
 
 def test_render_rejects_a_grid_that_does_not_tile_the_panel(tmp_path, render_env):
@@ -183,3 +202,16 @@ def test_tile_cache_resizes_to_the_cell_size(tmp_path):
     connect(tmp_path / "catalog.sqlite3").close()
     assert TileCache(tmp_path, tile_px=128).get("tiles/t.jpg").size == (128, 128)
     assert TileCache(tmp_path).get("tiles/t.jpg").size == (256, 256)
+
+
+def test_cell_mse_is_squared_raw_pixel_error():
+    target = np.zeros((16, 256), dtype=np.float32)
+    matched = target.copy()
+    matched[0] = 10.0 / 255.0
+    matched[1, :128] = 20.0 / 255.0
+    result = MatchResult(
+        np.zeros(16, dtype=np.int64), 0.0, target.reshape(4, 4, 16, 16), matched.reshape(4, 4, 16, 16),
+        np.zeros(16, dtype=bool), np.zeros(16, dtype=np.float32), np.zeros(16, dtype=bool), np.zeros((16, 2), dtype=np.int8),
+    )
+    mse = cell_mse(result)
+    assert np.isclose(mse[0], 100.0) and np.isclose(mse[1], 200.0) and np.all(mse[2:] == 0)

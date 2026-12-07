@@ -132,14 +132,25 @@ def make_parser() -> argparse.ArgumentParser:
     )
     render.add_argument(
         "--bright-tiles", type=int, default=None,
-        help="keep only the N cleanest neutral-white physical tiles at runtime (default off; --light: 36)",
+        help="keep only the N cleanest neutral-white physical tiles at runtime (default off; --light: 120)",
     )
     render.add_argument(
-        "--bright-local-unique",
+        "--bright-tone",
         action=argparse.BooleanOptionalAction,
         default=None,
-        help="bright solid cells may repeat a tile unless an edge cell or a touching cell shows it "
+        help="place bright solid cells outward from the edge cells, matching the colour of placed neighbours "
         "(default: on under --light when --grid > 4)",
+    )
+    render.add_argument(
+        "--max-accuracy",
+        action="store_true",
+        help="the full matcher on any grid: Top-128 + 64 Hamming candidates, 48 tiles x 11 angles x 9 shifts, "
+        "all solid tiles, no solid hold or colour filtering (alternative to --light)",
+    )
+    render.add_argument(
+        "--pure-best",
+        action="store_true",
+        help="ablation ceiling: every cell takes its lowest-loss candidate; no uniqueness, cooldown or hysteresis",
     )
     render.add_argument("--nprobe", type=int, default=None, help="override the IVF probe count")
     render.add_argument("--stage2-tiles", type=int, default=None, help="distinct tiles scored by stage 2")
@@ -234,7 +245,8 @@ def main() -> None:
             args.edge_std_threshold, args.edge_cooldown_scale, args.cooldown_frames,
             args.cooldown_penalty, args.hysteresis_penalty, args.max_hold, args.hybrid_binary_weight,
             args.binary_candidates, args.grid, args.light, args.nprobe, args.stage2_tiles, args.stage2_angles,
-            (0,) if args.no_stage2_shifts else None, args.solid_hold, args.bright_tiles, args.bright_local_unique,
+            (0,) if args.no_stage2_shifts else None, args.solid_hold, args.bright_tiles, args.bright_tone,
+            args.max_accuracy, args.pure_best,
         )
     elif args.command == "prototype":
         download_geojson(args.geojson)

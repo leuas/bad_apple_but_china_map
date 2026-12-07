@@ -15,7 +15,7 @@ from pyproj import Transformer
 from .features import TARGET_HIGH, TARGET_LOW, crop_box, fine_image
 from .geo import haversine_km
 from .matcher import BINARY_CANDIDATES, HYBRID_BINARY_WEIGHT, FeatureIndex, TemporalMatcher
-from .solids import select_bright_solids
+from .solids import ToneModel, select_bright_solids
 
 WIDTH, HEIGHT, FPS = 1920, 1080, 30
 GRID_PIXELS = 1024  # the square tile area on the left panel (28 px margin)
@@ -31,7 +31,19 @@ LIGHT_SETTINGS = {
     "stage2_angles": (-30.0, -15.0, 0.0, 15.0, 30.0),
     "stage2_shifts": (0,),
     "solid_hold": 4,  # frames a solid cell keeps its tile (staggered across cells)
-    "bright_tiles": 36,  # cleanest neutral-white physical tiles kept at runtime
+    "bright_tiles": 120,  # cleanest neutral-white physical tiles kept at runtime
+}
+# `--max-accuracy`: the full 4x4 matcher (Top-128 + 64 Hamming candidates, 48 tiles x 11 angles x 9 shifts)
+# applied to any grid, with none of the look-oriented solid handling.
+MAX_ACCURACY_SETTINGS = {
+    "solid_top_k": 0,
+    "edge_candidates": 128,
+    "binary_candidates": 64,
+    "nprobe": 128,
+    "stage2_tiles": 48,
+    "solid_hold": 0,
+    "bright_tiles": 0,
+    "bright_tone": False,
 }
 
 ORANGE = (255, 126, 28)
@@ -194,6 +206,13 @@ def _queries(frame: Image.Image, grid: int = 4) -> tuple[np.ndarray, np.ndarray]
     return coarse.astype(np.float32), fine.astype(np.float32)
 
 
+def cell_mse(result) -> np.ndarray:
+    """Per-cell mean squared pixel error on the raw [0, 255] scale (matched tile vs mapped target)."""
+    target = result.target.reshape(-1, 256) * 255.0
+    matched = result.matched.reshape(-1, 256) * 255.0
+    return np.mean((target - matched) ** 2, axis=1)
+
+
 def cell_metrics(result, threshold: float) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     """Per-cell binary match fraction, raw [0, 255] MAE, and cell-type index.
 
@@ -252,7 +271,9 @@ def render_clip(
     stage2_shifts: tuple[int, ...] | None = None,
     solid_hold: int | None = None,
     bright_tiles: int | None = None,
-    bright_local_unique: bool | None = None,
+    bright_tone: bool | None = None,
+    max_accuracy: bool = False,
+    pure_best: bool = False,
 ) -> Path:
     if end_frame <= start_frame:
         raise ValueError("end_frame must be greater than start_frame")
@@ -269,9 +290,21 @@ def render_clip(
         stage2_shifts = light_settings["stage2_shifts"] if stage2_shifts is None else stage2_shifts
         solid_hold = light_settings["solid_hold"] if solid_hold is None else solid_hold
         bright_tiles = light_settings["bright_tiles"] if bright_tiles is None else bright_tiles
+    if max_accuracy:
+        if light:
+            raise ValueError("--light and --max-accuracy are alternative presets")
+        accurate = MAX_ACCURACY_SETTINGS
+        solid_top_k = accurate["solid_top_k"]
+        edge_candidates = accurate["edge_candidates"]
+        binary_candidates = accurate["binary_candidates"]
+        nprobe = accurate["nprobe"] if nprobe is None else nprobe
+        stage2_tiles = accurate["stage2_tiles"] if stage2_tiles is None else stage2_tiles
+        solid_hold = accurate["solid_hold"] if solid_hold is None else solid_hold
+        bright_tiles = accurate["bright_tiles"] if bright_tiles is None else bright_tiles
+        bright_tone = accurate["bright_tone"] if bright_tone is None else bright_tone
     solid_hold, bright_tiles = solid_hold or 0, bright_tiles or 0
-    if bright_local_unique is None:  # bright cells may repeat a tile away from their neighbours on big light grids
-        bright_local_unique = light and grid > 4
+    if bright_tone is None:  # tone-match bright cells to their neighbours on big light grids
+        bright_tone = light and grid > 4
     cells = grid * grid
     cell_px = GRID_PIXELS // grid
     frame_count = end_frame - start_frame
@@ -280,15 +313,16 @@ def render_clip(
     started = time.monotonic()
     index = FeatureIndex(feature_path)
     solid_allowed = None
+    tones = ToneModel(index, data_dir) if (bright_tiles or bright_tone) else None
     if bright_tiles:
-        # Under local uniqueness a small pool is fine; otherwise a full-white frame needs cells + 16 tiles.
-        floor = 1 if bright_local_unique else cells + 16
-        solid_allowed, bright_info = select_bright_solids(index, data_dir, bright_tiles, min_tiles=floor)
+        # A full-white frame needs a distinct tile for every cell, so keep at least cells + 16.
+        solid_allowed, bright_info = select_bright_solids(index, tones, bright_tiles, min_tiles=cells + 16)
         print(
             f"clean solid-bright pool: {int(bright_info['tiles'])} tiles / {int(bright_info['views'])} views; "
             f"luma min/mean/max/std {bright_info['luma_min']:.0f}/{bright_info['luma']:.1f}/"
-            f"{bright_info['luma_max']:.0f}/{bright_info['luma_std']:.1f}; "
-            f"mean green cast {bright_info['cast_excess']:.2f}; {int(bright_info['dropped_views'])} views dropped",
+            f"{bright_info['luma_max']:.0f}/{bright_info['luma_std']:.1f}; mean chroma "
+            f"{bright_info['chroma']:.1f}, pixel std {bright_info['pixel_std']:.1f}; "
+            f"{int(bright_info['dropped_views'])} views dropped",
             flush=True,
         )
     matcher = TemporalMatcher(
@@ -309,7 +343,8 @@ def render_clip(
         nprobe=nprobe,
         solid_allowed=solid_allowed,
         solid_hold=solid_hold,
-        bright_local_unique=bright_local_unique,
+        tones=tones if bright_tone else None,
+        pure_best=pure_best,
         **({} if stage2_tiles is None else {"stage2_tiles": stage2_tiles}),
         **({} if stage2_angles is None else {"stage2_angles": stage2_angles}),
         **({} if stage2_shifts is None else {"stage2_shifts": stage2_shifts}),
@@ -346,6 +381,8 @@ def render_clip(
     match_total = 0.0
     frame_matches: list[float] = []
     raw_mae_total = 0.0
+    raw_mse_total = 0.0
+    cell_mse_sum = np.zeros(3)
     cell_counts = np.zeros(3)
     cell_binary = np.zeros(3)
     cell_mae = np.zeros(3)
@@ -365,8 +402,11 @@ def render_clip(
             match_total += match_percent
             frame_matches.append(match_percent)
             raw_mae_total += float(raw_mae.mean())
+            mse = cell_mse(result)
+            raw_mse_total += float(mse.mean())
             for kind in range(3):
                 chosen = cell_types == kind
+                cell_mse_sum[kind] += mse[chosen].sum()
                 cell_counts[kind] += chosen.sum()
                 cell_binary[kind] += binary[chosen].sum()
                 cell_mae[kind] += raw_mae[chosen].sum()
@@ -481,13 +521,16 @@ def render_clip(
         "grid": grid,
         "solid_hold": solid_hold,
         "bright_tiles": bright_tiles,
-        "bright_local_unique": bright_local_unique,
+        "bright_tone": bool(bright_tone),
+        "max_accuracy": max_accuracy,
+        "pure_best": pure_best,
         "frames": frame_count,
         "binary_match_mean": float(matches.mean()),
         "binary_match_min": float(matches.min()),
         "binary_match_median": float(np.median(matches)),
         "binary_match_max": float(matches.max()),
         "raw_mae_255": raw_mae_total / frame_count,
+        "raw_mse_255": raw_mse_total / frame_count,
         "unique_places": len(unique),
         "provinces_hit": len(seen_provinces),
         "km_travelled": travelled,
@@ -501,6 +544,7 @@ def render_clip(
                 "share": float(cell_counts[kind] / max(1.0, cell_counts.sum())),
                 "binary_match": float(cell_binary[kind] / max(1.0, cell_counts[kind])),
                 "raw_mae_255": float(cell_mae[kind] / max(1.0, cell_counts[kind])),
+                "raw_mse_255": float(cell_mse_sum[kind] / max(1.0, cell_counts[kind])),
             }
             for kind, name in enumerate(CELL_TYPES)
         },
@@ -510,7 +554,7 @@ def render_clip(
     print(
         f"summary average_binary_match={summary['binary_match_mean']:.3f}% "
         f"min/median/max={summary['binary_match_min']:.2f}/{summary['binary_match_median']:.2f}/{summary['binary_match_max']:.2f} "
-        f"raw_mae={summary['raw_mae_255']:.2f}/255 unique_places={len(unique):,} "
+        f"raw_mae={summary['raw_mae_255']:.2f}/255 raw_mse={summary['raw_mse_255']:.1f} unique_places={len(unique):,} "
         f"provinces={len(seen_provinces)}/34 km={travelled:,.0f} binary_threshold={threshold:.1f}"
     )
     print(
@@ -518,11 +562,11 @@ def render_clip(
         f"({summary['frames_per_second']:.1f} fps)"
     )
     total_cells = max(1.0, cell_counts.sum())
-    print("summary by cell type: cells  share  binary_match%  raw_MAE[0-255]")
+    print("summary by cell type: cells  share  binary_match%  raw_MAE[0-255]  raw_MSE[0-255^2]")
     for kind, name in enumerate(CELL_TYPES):
         count = max(1.0, cell_counts[kind])
         print(
             f"summary {name:12s} {int(cell_counts[kind]):5d}  {100 * cell_counts[kind] / total_cells:5.1f}%  "
-            f"{100 * cell_binary[kind] / count:7.2f}  {cell_mae[kind] / count:7.2f}"
+            f"{100 * cell_binary[kind] / count:7.2f}  {cell_mae[kind] / count:7.2f}  {cell_mse_sum[kind] / count:9.1f}"
         )
     return output_video
