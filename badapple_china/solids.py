@@ -12,7 +12,7 @@ from .features import crop_box
 from .matcher import FeatureIndex
 
 BRIGHT_TARGET_LUMA = 212.0  # centre of the 205-220 band the clean pool should sit in
-CAST_WEIGHT = 6.0  # luma points charged per unit of green cast above the allowed amount
+CAST_WEIGHT = 3.0  # luma points charged per unit of green cast above the allowed amount
 GREEN_OVER_BLUE_RED = 3.0  # allowed mean(G) - max(mean(R), mean(B))
 GREEN_OVER_RED = 6.0  # allowed mean(G) - mean(R)
 
