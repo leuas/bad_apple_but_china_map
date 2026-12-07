@@ -121,6 +121,19 @@ def make_parser() -> argparse.ArgumentParser:
     render.add_argument(
         "--binary-candidates", type=int, default=BINARY_CANDIDATES, help="extra stage-2 candidates by Hamming distance (0 = off)"
     )
+    render.add_argument("--grid", type=int, default=4, help="cells per side (4 = 16 tiles, 8 = 64 tiles)")
+    render.add_argument(
+        "--light",
+        action="store_true",
+        help="lighter stage 2 for big grids: all solid tiles, Top-64 shortlist, nprobe 48, 16 tiles x 5 angles, no shifts",
+    )
+    render.add_argument("--nprobe", type=int, default=None, help="override the IVF probe count")
+    render.add_argument("--stage2-tiles", type=int, default=None, help="distinct tiles scored by stage 2")
+    render.add_argument(
+        "--stage2-angles", type=lambda text: tuple(float(v) for v in text.split(",")), default=None,
+        help="comma-separated rotations, a subset of -37.5..37.5 in 7.5 steps",
+    )
+    render.add_argument("--no-stage2-shifts", action="store_true", help="skip the +/-10 px window shifts")
     render.add_argument("--edge-std-threshold", type=float, default=0.1)
     render.add_argument("--edge-cooldown-scale", type=float, default=0.0)
     render.add_argument("--cooldown-frames", type=float, default=45.0)
@@ -206,7 +219,8 @@ def main() -> None:
             args.start_frame, args.end_frame, args.solid_top_k, args.edge_top_k, args.edge_candidates,
             args.edge_std_threshold, args.edge_cooldown_scale, args.cooldown_frames,
             args.cooldown_penalty, args.hysteresis_penalty, args.max_hold, args.hybrid_binary_weight,
-            args.binary_candidates,
+            args.binary_candidates, args.grid, args.light, args.nprobe, args.stage2_tiles, args.stage2_angles,
+            (0,) if args.no_stage2_shifts else None,
         )
     elif args.command == "prototype":
         download_geojson(args.geojson)

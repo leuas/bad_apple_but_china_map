@@ -1,6 +1,7 @@
 from pathlib import Path
 
 import numpy as np
+import pytest
 
 from badapple_china import matcher
 from badapple_china.features import DARK, EDGE, FINE_ANGLES, FINE_EXT, FINE_PAD, LUMINANCE_HIGH, LUMINANCE_LOW, write_feature_bundle
@@ -319,3 +320,56 @@ def test_edge_shortlist_unions_l2_and_hamming_candidates(tmp_path):
     union = TemporalMatcher(index, edge_candidates=1, binary_candidates=2).edge_shortlist(query)[0]
     assert {int(index.tile_ids[i]) for i in union} == {0, 1}
     assert len(set(union.tolist())) == len(union)  # duplicates are merged
+
+
+def white_pool(tmp_path, solids=90):
+    views = np.full((solids, 256), to_view(1.0), dtype=np.uint8)
+    kinds = np.full(solids, DARK, dtype=np.uint8)
+    return write_index(tmp_path / "pool64.npz", views, kinds)
+
+
+def test_sixty_four_solid_cells_draw_distinct_tiles_from_the_whole_pool(tmp_path):
+    index = white_pool(tmp_path, solids=90)
+    matcher_ = TemporalMatcher(index, solid_top_k=0, cells=64, seed=5)  # 0 = every distinct solid tile
+    assert matcher_.solid_top_k == 90
+    queries = np.ones((64, 256), dtype=np.float32)
+    for frame in range(30):
+        result = matcher_.match(queries, frame)
+        assert len(set(index.physical_indices[result.indices].tolist())) == 64
+    assert result.target.shape == (8, 8, 16, 16) and result.matched.shape == (8, 8, 16, 16)
+    with pytest.raises(ValueError):
+        matcher_.match(queries[:16], 0)  # the cell count is fixed per matcher
+
+
+def test_sixty_four_edge_cells_fall_back_to_wider_shortlist_for_distinct_tiles(tmp_path):
+    # Seventy identical silhouettes, but stage 2 only keeps four tiles per cell.
+    exact = (split_target32() * 255).astype(np.uint8)
+    patches = np.stack([np.stack([exact] * len(FINE_ANGLES))] * 70)
+    index = fine_bundle(tmp_path, patches, zero_only=True)
+    coarse = split_target32().reshape(16, 2, 16, 2).mean(axis=(1, 3)).reshape(1, 256)
+    queries, fine_targets = np.repeat(coarse, 64, axis=0), np.repeat(split_target32().reshape(1, 1024), 64, axis=0)
+    result = TemporalMatcher(index, cells=64, stage2_tiles=4, edge_candidates=70).match(queries, 0, fine_targets)
+    assert len(set(index.physical_indices[result.indices].tolist())) == 64
+
+
+def test_stage2_can_be_restricted_to_chosen_angles_without_shifts(tmp_path):
+    exact = (split_target32() * 255).astype(np.uint8)
+    wrong = (255 - exact).astype(np.uint8)
+    patches = np.stack([wrong] * len(FINE_ANGLES))
+    patches[FINE_ANGLES.index(15.0)] = exact
+    patches[FINE_ANGLES.index(7.5)] = exact  # a window that is only reachable at an angle outside the subset
+    index = fine_bundle(tmp_path, patches[None])
+    queries, fine_targets = fine_queries(split_target32())
+    light = TemporalMatcher(index, stage2_angles=(-30.0, -15.0, 0.0, 15.0, 30.0), stage2_shifts=(0,))
+    result = light.match(queries, 0, fine_targets)
+    assert np.all(result.angles == 15.0) and np.all(result.shifts == 0)
+    assert result.mean_absolute_error < 1e-6
+    only_far = TemporalMatcher(index, stage2_angles=(30.0,), stage2_shifts=(0,))
+    assert np.all(only_far.match(queries, 0, fine_targets).angles == 30.0)  # only subset angles are ever used
+
+
+def test_stage2_options_are_validated(tmp_path):
+    index = fine_bundle(tmp_path, [np.stack([(split_target32() * 255).astype(np.uint8)] * len(FINE_ANGLES))])
+    for bad in ({"stage2_angles": (10.0,)}, {"stage2_angles": ()}, {"stage2_shifts": (3,)}, {"cells": 0}):
+        with pytest.raises(ValueError):
+            TemporalMatcher(index, **bad)

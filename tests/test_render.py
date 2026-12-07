@@ -15,7 +15,8 @@ from badapple_china.render import TileCache, _queries, cell_metrics, render_clip
 pytestmark = pytest.mark.skipif(shutil.which("ffmpeg") is None, reason="ffmpeg is required")
 
 
-def test_render_clip_smoke(tmp_path):
+@pytest.fixture
+def render_env(tmp_path):
     data_dir = tmp_path / "data"
     tiles = data_dir / "tiles"
     tiles.mkdir(parents=True)
@@ -64,6 +65,11 @@ def test_render_clip_smoke(tmp_path):
         ],
         check=True,
     )
+    return data_dir, features, geojson, source
+
+
+def test_render_clip_smoke(tmp_path, render_env):
+    data_dir, features, geojson, source = render_env
     output = tmp_path / "clip.mp4"
     samples = tmp_path / "samples"
     render_clip(data_dir, features, geojson, source, output, samples, 0, 5)
@@ -76,6 +82,26 @@ def test_render_clip_smoke(tmp_path):
     assert len(list(samples.glob("*.png"))) == 5
     with Image.open(next(samples.glob("*.png"))) as frame:
         assert frame.size == (1920, 1080)
+    assert summary["grid"] == 4
+
+
+def test_render_clip_8x8_light_smoke(tmp_path, render_env):
+    data_dir, features, geojson, source = render_env
+    output = tmp_path / "clip8.mp4"
+    samples = tmp_path / "samples8"
+    render_clip(data_dir, features, geojson, source, output, samples, 0, 4, grid=8, light=True)
+    summary = json.loads(output.with_suffix(".summary.json").read_text())
+    assert summary["grid"] == 8 and summary["frames"] == 4
+    assert sum(kind["cells"] for kind in summary["by_cell_type"].values()) == 4 * 64
+    assert len(list(samples.glob("*.png"))) == 4
+    with Image.open(next(samples.glob("*.png"))) as frame:
+        assert frame.size == (1920, 1080)
+
+
+def test_render_rejects_a_grid_that_does_not_tile_the_panel(tmp_path, render_env):
+    data_dir, features, geojson, source = render_env
+    with pytest.raises(ValueError):
+        render_clip(data_dir, features, geojson, source, tmp_path / "x.mp4", tmp_path / "s", 0, 2, grid=7)
 
 
 def test_cell_metrics_use_one_fixed_threshold():
@@ -134,3 +160,26 @@ def test_targets_map_silhouette_to_realistic_luminance():
     assert np.allclose(coarse, TARGET_LOW / 255.0) and np.allclose(fine, TARGET_LOW / 255.0)
     coarse, fine = _queries(white)
     assert np.allclose(coarse, TARGET_HIGH / 255.0, atol=1e-4)
+
+
+def test_queries_scale_with_the_grid():
+    frame = Image.new("RGB", (640, 480), (255, 255, 255))
+    for grid in (4, 8):
+        coarse, fine = _queries(frame, grid)
+        assert coarse.shape == (grid * grid, 256) and fine.shape == (grid * grid, 1024)
+    assert np.array_equal(_queries(frame)[0], _queries(frame, 4)[0])  # 4x4 is the default
+    left_half = Image.new("RGB", (640, 480), (0, 0, 0))
+    left_half.paste((255, 255, 255), (320, 0, 640, 480))
+    coarse, _ = _queries(left_half, 8)
+    cells = coarse.reshape(8, 8, 256)
+    assert np.all(cells[:, :3] < TARGET_LOW / 255.0 + 0.02) and np.all(cells[:, 5:] > TARGET_HIGH / 255.0 - 0.02)
+
+
+def test_tile_cache_resizes_to_the_cell_size(tmp_path):
+    pixels = np.random.default_rng(1).integers(0, 256, size=(256, 256, 3), dtype=np.uint8)
+    path = tmp_path / "tiles" / "t.jpg"
+    path.parent.mkdir()
+    Image.fromarray(pixels).save(path, quality=90)
+    connect(tmp_path / "catalog.sqlite3").close()
+    assert TileCache(tmp_path, tile_px=128).get("tiles/t.jpg").size == (128, 128)
+    assert TileCache(tmp_path).get("tiles/t.jpg").size == (256, 256)

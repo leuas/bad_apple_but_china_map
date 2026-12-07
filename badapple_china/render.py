@@ -17,7 +17,19 @@ from .geo import haversine_km
 from .matcher import BINARY_CANDIDATES, HYBRID_BINARY_WEIGHT, FeatureIndex, TemporalMatcher
 
 WIDTH, HEIGHT, FPS = 1920, 1080, 30
+GRID_PIXELS = 1024  # the square tile area on the left panel (28 px margin)
+GRID_ORIGIN = 28
 CELL_TYPES = ("solid_dark", "solid_bright", "edge")
+# `--light`: cheaper stage 2 for grids whose cells have simpler edges (tested with 8x8).
+LIGHT_SETTINGS = {
+    "solid_top_k": 0,  # draw from every distinct solid tile
+    "edge_candidates": 64,
+    "binary_candidates": 0,
+    "nprobe": 48,
+    "stage2_tiles": 16,
+    "stage2_angles": (-30.0, -15.0, 0.0, 15.0, 30.0),
+    "stage2_shifts": (0,),
+}
 
 ORANGE = (255, 126, 28)
 DARK = (11, 14, 18)
@@ -40,9 +52,10 @@ def _font(size: int, bold: bool = False) -> ImageFont.FreeTypeFont | ImageFont.I
 
 
 class TileCache:
-    def __init__(self, data_dir: Path, size: int = 384):
+    def __init__(self, data_dir: Path, size: int = 384, tile_px: int = 256):
         self.data_dir = data_dir
         self.size = size
+        self.tile_px = tile_px  # displayed cell size; 256 for 4x4, 128 for 8x8
         self.db = sqlite3.connect(data_dir / "catalog.sqlite3")
         self.cache: OrderedDict[tuple, Image.Image] = OrderedDict()
 
@@ -81,7 +94,7 @@ class TileCache:
                 window = fine_image(rgb, crop, angle, shift)
             else:
                 window = rgb.crop(crop_box(crop, rgb.width)) if crop else rgb
-            image = window.resize((256, 256), Image.Resampling.LANCZOS)
+            image = window.resize((self.tile_px, self.tile_px), Image.Resampling.LANCZOS)
         if transform >= 4:
             image = image.transpose(Image.Transpose.FLIP_LEFT_RIGHT)
         turns = transform % 4
@@ -95,7 +108,8 @@ class TileCache:
 
 
 class RadarMap:
-    def __init__(self, geojson_path: Path, size: tuple[int, int] = (390, 285)):
+    def __init__(self, geojson_path: Path, size: tuple[int, int] = (390, 285), dot_radius: int = 5):
+        self.dot_radius = dot_radius
         self.width, self.height = size
         data = json.loads(geojson_path.read_text("utf-8"))
         transformer = Transformer.from_crs(
@@ -145,12 +159,13 @@ class RadarMap:
         return int(sx), int(sy)
 
     def render(self, lons: np.ndarray, lats: np.ndarray) -> Image.Image:
+        r = self.dot_radius
         image = self.base.copy()
         draw = ImageDraw.Draw(image)
         xs, ys = self.transformer.transform(lons.tolist(), lats.tolist())
         for x, y in zip(xs, ys):
             sx, sy = self._screen(x, y)
-            draw.ellipse((sx - 5, sy - 5, sx + 5, sy + 5), fill=ORANGE, outline=(255, 205, 132), width=1)
+            draw.ellipse((sx - r, sy - r, sx + r, sy + r), fill=ORANGE, outline=(255, 205, 132), width=1)
         return image
 
 
@@ -167,11 +182,12 @@ def _target(gray: Image.Image, size: int) -> np.ndarray:
     return (TARGET_LOW + np.clip(pixels, 0.0, 1.0) * (TARGET_HIGH - TARGET_LOW)) / 255.0
 
 
-def _queries(frame: Image.Image) -> tuple[np.ndarray, np.ndarray]:
+def _queries(frame: Image.Image, grid: int = 4) -> tuple[np.ndarray, np.ndarray]:
     """Per-cell targets: 16x16 for FAISS retrieval and 32x32 for stage-2 scoring."""
     gray = ImageOps.grayscale(frame)
-    coarse = _target(gray, 64).reshape(4, 16, 4, 16).transpose(0, 2, 1, 3).reshape(16, 256)
-    fine = _target(gray, 128).reshape(4, 32, 4, 32).transpose(0, 2, 1, 3).reshape(16, 1024)
+    cells = grid * grid
+    coarse = _target(gray, 16 * grid).reshape(grid, 16, grid, 16).transpose(0, 2, 1, 3).reshape(cells, 256)
+    fine = _target(gray, 32 * grid).reshape(grid, 32, grid, 32).transpose(0, 2, 1, 3).reshape(cells, 1024)
     return coarse.astype(np.float32), fine.astype(np.float32)
 
 
@@ -180,8 +196,8 @@ def cell_metrics(result, threshold: float) -> tuple[np.ndarray, np.ndarray, np.n
 
     One fixed global grayscale ``threshold`` binarizes target and matched pixels alike.
     """
-    target = result.target.reshape(16, 256) * 255.0
-    matched = result.matched.reshape(16, 256) * 255.0
+    target = result.target.reshape(-1, 256) * 255.0
+    matched = result.matched.reshape(-1, 256) * 255.0
     binary = np.mean((target >= threshold) == (matched >= threshold), axis=1)
     raw_mae = np.mean(np.abs(target - matched), axis=1)
     types = np.where(result.edge_cells, 2, np.where(target.mean(axis=1) < threshold, 0, 1))
@@ -189,7 +205,8 @@ def cell_metrics(result, threshold: float) -> tuple[np.ndarray, np.ndarray, np.n
 
 
 def _blocks_to_image(blocks: np.ndarray) -> np.ndarray:
-    return blocks.transpose(0, 2, 1, 3).reshape(64, 64)
+    grid = blocks.shape[0]
+    return blocks.transpose(0, 2, 1, 3).reshape(grid * 16, grid * 16)
 
 
 def _read_exact(stream, size: int) -> bytes:
@@ -224,9 +241,28 @@ def render_clip(
     max_hold: int = 18,
     hybrid_binary_weight: float = HYBRID_BINARY_WEIGHT,
     binary_candidates: int = BINARY_CANDIDATES,
+    grid: int = 4,
+    light: bool = False,
+    nprobe: int | None = None,
+    stage2_tiles: int | None = None,
+    stage2_angles: tuple[float, ...] | None = None,
+    stage2_shifts: tuple[int, ...] | None = None,
 ) -> Path:
     if end_frame <= start_frame:
         raise ValueError("end_frame must be greater than start_frame")
+    if grid < 1 or GRID_PIXELS % grid:
+        raise ValueError(f"grid must divide {GRID_PIXELS}, got {grid}")
+    if light:  # the light preset sets the shortlist and solid settings; explicit stage-2 flags still win
+        light_settings = LIGHT_SETTINGS
+        solid_top_k = light_settings["solid_top_k"]
+        edge_candidates = light_settings["edge_candidates"]
+        binary_candidates = light_settings["binary_candidates"]
+        nprobe = light_settings["nprobe"] if nprobe is None else nprobe
+        stage2_tiles = light_settings["stage2_tiles"] if stage2_tiles is None else stage2_tiles
+        stage2_angles = light_settings["stage2_angles"] if stage2_angles is None else stage2_angles
+        stage2_shifts = light_settings["stage2_shifts"] if stage2_shifts is None else stage2_shifts
+    cells = grid * grid
+    cell_px = GRID_PIXELS // grid
     frame_count = end_frame - start_frame
     start_seconds = start_frame / FPS
     duration = frame_count / FPS
@@ -246,9 +282,14 @@ def render_clip(
         max_hold=max_hold,
         hybrid_binary_weight=hybrid_binary_weight,
         binary_candidates=binary_candidates,
+        cells=cells,
+        nprobe=nprobe,
+        **({} if stage2_tiles is None else {"stage2_tiles": stage2_tiles}),
+        **({} if stage2_angles is None else {"stage2_angles": stage2_angles}),
+        **({} if stage2_shifts is None else {"stage2_shifts": stage2_shifts}),
     )
-    cache = TileCache(data_dir)
-    radar = RadarMap(geojson_path)
+    cache = TileCache(data_dir, size=max(384, 3 * cells), tile_px=cell_px)
+    radar = RadarMap(geojson_path, dot_radius=5 if cells <= 16 else 3)
     samples_dir.mkdir(parents=True, exist_ok=True)
     output_video.parent.mkdir(parents=True, exist_ok=True)
     sample_offsets = set(np.linspace(0, frame_count - 1, 5, dtype=int).tolist())
@@ -274,7 +315,7 @@ def render_clip(
     value_font, small_font = _font(27, True), _font(14)
     unique: set[int] = set()
     seen_provinces: set[str] = set()
-    previous_locations: list[tuple[float, float] | None] = [None] * 16
+    previous_locations: list[tuple[float, float] | None] = [None] * cells
     travelled = 0.0
     match_total = 0.0
     frame_matches: list[float] = []
@@ -289,7 +330,7 @@ def render_clip(
             if len(data) != 640 * 480 * 3:
                 raise RuntimeError(f"source ended after {offset} of {frame_count} requested frames")
             original = Image.fromarray(np.frombuffer(data, dtype=np.uint8).reshape(480, 640, 3))
-            queries, fine_targets = _queries(original)
+            queries, fine_targets = _queries(original, grid)
             absolute_frame = start_frame + offset
             result = matcher.match(queries, absolute_frame, fine_targets)
             selected = result.indices
@@ -306,7 +347,7 @@ def render_clip(
 
             canvas = Image.new("RGB", (WIDTH, HEIGHT), DARK)
             for cell, tile_index in enumerate(selected):
-                row, col = divmod(cell, 4)
+                row, col = divmod(cell, grid)
                 canvas.paste(
                     cache.get(
                         str(index.paths[tile_index]),
@@ -316,7 +357,7 @@ def render_clip(
                         float(result.angles[cell]) if result.fine[cell] else None,
                         (int(result.shifts[cell][0]), int(result.shifts[cell][1])),
                     ),
-                    (28 + col * 256, 28 + row * 256),
+                    (GRID_ORIGIN + col * cell_px, GRID_ORIGIN + row * cell_px),
                 )
                 location = (float(index.lons[tile_index]), float(index.lats[tile_index]))
                 if previous_locations[cell] is not None and previous_locations[cell] != location:
@@ -337,7 +378,7 @@ def render_clip(
             matched_grid = _blocks_to_image(result.matched)
             # Orange marks pixels where the fixed-threshold silhouettes disagree.
             mismatch = (target_grid * 255.0 >= threshold) != (matched_grid * 255.0 >= threshold)
-            diff_rgb = np.zeros((64, 64, 3), dtype=np.uint8)
+            diff_rgb = np.zeros((grid * 16, grid * 16, 3), dtype=np.uint8)
             diff_rgb[mismatch] = ORANGE
             diff_panel = Image.new("RGB", (370, 208))
             diff_square = Image.fromarray(diff_rgb).resize((208, 208), Image.Resampling.NEAREST)
@@ -363,7 +404,8 @@ def render_clip(
                 draw.text((stat_x, y + 23), value, font=value_font, fill=WHITE if stat_number else ORANGE)
             draw.text((1100, 731), "LIVE MATCH PARAMETERS", font=label_font, fill=MUTED)
             parameter_lines = (
-                f"SOLID TOP-{solid_top_k} • EDGE TOP-{edge_candidates} + ROTATE ±37.5°",
+                f"{grid}X{grid} GRID • SOLID {'ALL' if solid_top_k == 0 else f'TOP-{solid_top_k}'} • "
+                f"EDGE TOP-{edge_candidates} + ROTATE ±{max(abs(a) for a in (stage2_angles or (37.5,))):g}°",
                 f"RAW TILES • TARGET {TARGET_LOW:.0f}–{TARGET_HIGH:.0f} • T={threshold:.0f}",
                 "ESRI IMAGERY • AWS TERRARIUM",
                 f"COOLDOWN {cooldown_frames:.0f}f • HOLD {max_hold}f • IVF-SQ8 • D4",
@@ -410,6 +452,7 @@ def render_clip(
     elapsed = time.monotonic() - started
     matches = np.asarray(frame_matches)
     summary = {
+        "grid": grid,
         "frames": frame_count,
         "binary_match_mean": float(matches.mean()),
         "binary_match_min": float(matches.min()),
