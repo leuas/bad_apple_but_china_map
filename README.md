@@ -2,6 +2,64 @@
 
 An end-to-end Python pipeline that recreates **Bad Apple!!** at 30 fps with a 4×4 grid of real satellite tiles whose centers lie inside China. The 1920×1080 composite includes the source frame, an orange descriptor-difference map, a China Albers radar, and live geographic/match statistics.
 
+## Mars colour previews
+
+After installing the dependencies below, run `python -m badapple_china.cli mars-color --quadtree-static` from the repository root with `curl` and FFmpeg on PATH. This generates a five-second preview from the bundled China clip. Generated Mars videos, samples and summaries stay local under `output/`.
+
+`python -m badapple_china.cli mars-color --quadtree-static` keeps the adaptive grid and gutters below. Terrain selection depends on the local silhouette, not the frame number or which crops other cells have claimed. Large solid candidates are checked at native resolution to reduce bright holes in dark regions. The same crop can appear in multiple locations.
+
+To render an entire local video instead of the bundled five-second inset, use:
+
+```bash
+python -m badapple_china.cli mars-color --quadtree-static --full --source-video data/bad_apple_source.mp4
+```
+
+`--full` counts decoded frames at 30 fps and writes `output/mars_color_quadtree_static_full.mp4`. It cannot be combined with explicit frame bounds. Both quadtree modes show an already-selected terrain crop in the sidebar without forcing a named crater or drawing a highlight on the mosaic.
+
+### 1080p quadtree — 1×1 to 64×64
+
+`python -m badapple_china.cli mars-color --quadtree` starts with the whole 1280×960 mosaic as one tile. Only regions containing both silhouette tones split into quadrants, down to 20×15 pixels. When a boundary leaves, uniform siblings merge back into one continuous Viking crop. The split depends on shape, not motion: stationary contours still retain detail. Large crops stay fixed while smaller ones refresh in staggered groups.
+
+Each manifest entry is `[left, top, right, bottom, x, y, t]`. The first four numbers are the exclusive-end box relative to the mosaic origin. Crop that size at Viking `(x,y)`, mirror horizontally if `t >= 4`, then rotate counterclockwise by `(t % 4) * 90°`. Each tile gives up one pixel on each side for a 2 px shared gutter. Dark IoU is measured before gutters and encoding.
+
+### 4K atlas — adaptive and strict
+
+`python -m badapple_china.cli mars-color --adaptive` keeps each uniform 320×240 cell intact. A cell containing both silhouette tones splits into four 160×120 crops, then rejoins when the boundary moves away. Each crop is a single piece of Viking imagery. The internal 4 px gutters trim 2 px from each adjoining crop; there are no smaller hidden subdivisions. Each of the 64 entries in the `cells` manifest contains one or four `[x,y,t]` records in row order. Scores measure terrain before drawing gutters.
+
+Both 4K modes refine the 48 nearest candidates at 32×24 with 25 whole-window shifts, scoring luminance error and silhouette mismatch.
+
+`python -m badapple_china.cli mars-color --atlas` renders 3840×2160. All 64 cells, including those crossing the silhouette, are single continuous Viking map crops separated by 4 px gutters. No within-cell compositing, scaling or grading is applied. The matcher compares the **whole** shape in each edge cell against landscape and portrait crops, reserving distinct centres for the hardest cells first. White dots on the flat map mark base locations and orange dots mark edge tiles. The ring, globe and close-up locate the highlighted cell.
+
+The renderer saves a lossless PNG and JSON manifest for frame 944 (or the first frame if 944 is outside the interval). Each entry in `crops[row][col]` gives `[x, y, t]`. Starting at `(x, y)` on the original JPEG, crop 320×240 for even `t` or 240×320 for odd `t`, mirror horizontally if `t >= 4`, then rotate counterclockwise by `90 * (t % 4)` degrees with expansion. Compare with the PNG, not the lossy H.264 stream. The manifest includes the JPEG URL and SHA-256.
+
+### Changing terrain and contour detail
+
+`python -m badapple_china.cli mars-color --terrain` keeps the 4:3 contour pass below but favours warm, textured terrain. Each base cell cycles through four pairs of real dark/light crops, changing every 12 frames with staggered phases. Only 5–6 base cells are scheduled to refresh per frame. The 100,000 candidates include 512 base crops, 13 named sites and 99,475 contour patches.
+
+Once per second the renderer selects a named crater for each tone with a fully uniform cell. A crater moves or drops out if the silhouette reaches its cell. The sidebar magnifies an actual cell, with its row-major number and a globe centred on its coordinates from the [IAU/USGS Gazetteer of Planetary Nomenclature](https://planetarynames.wr.usgs.gov/SearchResults?Feature+Type=9_Crater%2C+craters&Target=20_Mars&pageSize=5000). Only the locator globe has simulated lighting. The extra relief trades some dark-region overlap for more visible geology (96.94% vs 98.84% dark IoU on this clip).
+
+Run `python -m badapple_china.cli mars-color --detail` to keep the source's 4:3 proportions. This is **not** a strict 64-tile render. Each of the 8×8 base cells has a fixed dark and light 128×96 terrain crop. Uniform areas retain the same terrain across frames. Along the silhouette, mixed 16×16 squares are matched independently against 99,872 smaller Viking crops using all eight rotations/reflections. The map marks active base crops in white and contour crops in orange. No brightness grading or source pixels are applied to the mosaic.
+
+`DARK IoU` measures the intersection divided by the union of the source and mosaic dark regions (thresholds 128 and 105 respectively) at 1024×768 before display resizing and encoding. It excludes correct white background pixels and is **not** the `MATCH` percentage below.
+
+### Strict 64-tile mode (default)
+
+The 100,000 crops have distinct positions on the same map, not necessarily disjoint footprints. The index keeps 384 dark and 384 bright crops and uses the remaining 99,232 for edges. Only edge descriptors are expanded eight ways. At this size FAISS switches from exact flat search to IVF-SQ8 for edge retrieval.
+
+The fine pass scores the top 128 edge candidates at 11 rotations (−37.5° to +37.5° in 7.5° steps). For the best 32 distinct crops it also tries ±8 native pixels and zero on each axis at the best angle and its neighbours. It scores 32×32 previews by normalized MSE + 0.10 × binary mismatch. Rotated previews are cached on demand; the final 128×128 cells sample the original RGB map at the winning positions, without zoom or black corners. The map and distances use the shifted centres. On these 150 frames, binary agreement in edge cells rose from 94.63% to 96.92%.
+
+After installing the Python dependencies below, run from the repository root with `curl` and FFmpeg on PATH:
+
+```bash
+python -m badapple_china.cli mars-color
+```
+
+This downloads and verifies the [USGS Viking MDIM 2.1 colour mosaic](https://astrogeology.usgs.gov/search/map/mars_viking_colorized_global_mosaic_232m) (NASA Ames / USGS, **1 km/px JPEG** derivative, 35 MiB) in `data/mars/`. The publisher combined Viking colour with MDIM terrain detail. The renderer uses the published RGB pixels without grading. It scans overlapping 128×128 crops outside the polar tips and indexes 16×16 luminance descriptors. `MATCH` measures binary agreement on the rendered RGB grid reduced to 16×16 per cell before video encoding (threshold 105, target 60–150), not full-resolution pixel accuracy or a direct comparison with the China scores.
+
+The default input is the original-frame inset and audio of the bundled `prototype_authentic_900_1050.mp4`, so the available interval is `[900, 1050)`. To use a full local source instead, pass `--source-video path/to/source.mp4 --start-frame 900 --end-frame 1050`. Use `--output` and `--samples-dir` to keep alternate renders separate.
+
+The map shows crop centres; the ring highlights the highest-contrast target cell (numbered from 1 in row-major order). `KM TRAVELLED` sums centre-to-centre changes for each cell on a sphere of radius 3,389.5 km. No Earth catalog or elevation data is used.
+
 ## Prototype progression (frames 900–1049)
 
 | Version | Library | Avg Match | Clip |

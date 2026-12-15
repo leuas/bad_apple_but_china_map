@@ -6,6 +6,7 @@ import sqlite3
 import subprocess
 import time
 from collections import OrderedDict
+from contextlib import contextmanager
 from pathlib import Path
 
 import numpy as np
@@ -191,18 +192,21 @@ def _fit(image: Image.Image, size: tuple[int, int], fill: tuple[int, int, int] =
     return result
 
 
-def _target(gray: Image.Image, size: int) -> np.ndarray:
-    """Black/white silhouette mapped to the realistic Earth range, normalized by 255."""
+def _target(gray: Image.Image, size: int, target_range: tuple[float, float]) -> np.ndarray:
+    """Black/white silhouette mapped to the imagery range, normalized by 255."""
+    low, high = target_range
     pixels = np.asarray(gray.resize((size, size), Image.Resampling.LANCZOS), dtype=np.float32) / 255.0
-    return (TARGET_LOW + np.clip(pixels, 0.0, 1.0) * (TARGET_HIGH - TARGET_LOW)) / 255.0
+    return (low + np.clip(pixels, 0.0, 1.0) * (high - low)) / 255.0
 
 
-def _queries(frame: Image.Image, grid: int = 4) -> tuple[np.ndarray, np.ndarray]:
+def _queries(
+    frame: Image.Image, grid: int = 4, target_range: tuple[float, float] = (TARGET_LOW, TARGET_HIGH)
+) -> tuple[np.ndarray, np.ndarray]:
     """Per-cell targets: 16x16 for FAISS retrieval and 32x32 for stage-2 scoring."""
     gray = ImageOps.grayscale(frame)
     cells = grid * grid
-    coarse = _target(gray, 16 * grid).reshape(grid, 16, grid, 16).transpose(0, 2, 1, 3).reshape(cells, 256)
-    fine = _target(gray, 32 * grid).reshape(grid, 32, grid, 32).transpose(0, 2, 1, 3).reshape(cells, 1024)
+    coarse = _target(gray, 16 * grid, target_range).reshape(grid, 16, grid, 16).transpose(0, 2, 1, 3).reshape(cells, 256)
+    fine = _target(gray, 32 * grid, target_range).reshape(grid, 32, grid, 32).transpose(0, 2, 1, 3).reshape(cells, 1024)
     return coarse.astype(np.float32), fine.astype(np.float32)
 
 
@@ -241,6 +245,65 @@ def _read_exact(stream, size: int) -> bytes:
         chunks.append(chunk)
         remaining -= len(chunk)
     return b"".join(chunks)
+
+
+def _frames(stream, count: int):
+    for offset in range(count):
+        data = _read_exact(stream, 640 * 480 * 3)
+        if len(data) != 640 * 480 * 3:
+            raise RuntimeError(f"source ended after {offset} of {count} requested frames")
+        yield Image.frombytes("RGB", (640, 480), data)
+
+
+@contextmanager
+def video_pipes(
+    source_video: Path, output_video: Path, start_frame: int, frame_count: int, crop: str = "",
+    *, size: tuple[int, int] = (WIDTH, HEIGHT),
+):
+    """Decode 640x480 frames and mux the same source interval's audio into the composite."""
+    if source_video.resolve() == output_video.resolve():
+        raise ValueError("source and output videos must be different")
+    output_video.parent.mkdir(parents=True, exist_ok=True)
+    start_seconds = start_frame / FPS
+    duration = frame_count / FPS
+    filters = [f"fps={FPS}"]
+    if crop:
+        # The bundled 4:3 inset is rounded to 277x208. Padding it would create a
+        # one-pixel black stripe and trigger false contour splits along the entire edge.
+        filters.extend([f"crop={crop}", "scale=640:480"])
+    else:
+        filters.extend(["scale=640:480:force_original_aspect_ratio=decrease", "pad=640:480:(ow-iw)/2:(oh-ih)/2"])
+    decoder_command = [
+        "ffmpeg", "-loglevel", "error", "-ss", f"{start_seconds:.6f}", "-i", str(source_video),
+        "-t", f"{duration:.6f}", "-vf", ",".join(filters), "-f", "rawvideo", "-pix_fmt", "rgb24", "-",
+    ]
+    encoder_command = [
+        "ffmpeg", "-y", "-loglevel", "warning",
+        "-f", "rawvideo", "-pix_fmt", "rgb24", "-s", f"{size[0]}x{size[1]}", "-r", str(FPS), "-i", "-",
+        "-ss", f"{start_seconds:.6f}", "-t", f"{duration:.6f}", "-i", str(source_video),
+        "-map", "0:v:0", "-map", "1:a:0?", "-c:v", "libx264", "-preset", "medium", "-crf", "18",
+        "-pix_fmt", "yuv420p", "-c:a", "aac", "-b:a", "192k", "-shortest", "-movflags", "+faststart", str(output_video),
+    ]
+    decoder = subprocess.Popen(decoder_command, stdout=subprocess.PIPE)
+    encoder = subprocess.Popen(encoder_command, stdin=subprocess.PIPE)
+    try:
+        yield _frames(decoder.stdout, frame_count), encoder.stdin
+    except BaseException:
+        for process in (decoder, encoder):
+            if process.poll() is None:
+                process.terminate()
+        output_video.unlink(missing_ok=True)
+        raise
+    finally:
+        decoder.stdout.close()
+        try:
+            encoder.stdin.close()
+        except OSError:
+            pass
+        decoder_status = decoder.wait()
+        encoder_status = encoder.wait()
+    if decoder_status != 0 or encoder_status != 0:
+        raise RuntimeError(f"FFmpeg failed: decoder={decoder_status}, encoder={encoder_status}")
 
 
 def render_clip(
@@ -308,8 +371,6 @@ def render_clip(
     cells = grid * grid
     cell_px = GRID_PIXELS // grid
     frame_count = end_frame - start_frame
-    start_seconds = start_frame / FPS
-    duration = frame_count / FPS
     started = time.monotonic()
     index = FeatureIndex(feature_path)
     solid_allowed = None
@@ -352,25 +413,7 @@ def render_clip(
     cache = TileCache(data_dir, size=max(384, 3 * cells), tile_px=cell_px)
     radar = RadarMap(geojson_path, dot_radius=5 if cells <= 16 else 3)
     samples_dir.mkdir(parents=True, exist_ok=True)
-    output_video.parent.mkdir(parents=True, exist_ok=True)
     sample_offsets = set(np.linspace(0, frame_count - 1, 5, dtype=int).tolist())
-
-    decoder_command = [
-        "ffmpeg", "-loglevel", "error", "-ss", f"{start_seconds:.6f}", "-i", str(source_video),
-        "-t", f"{duration:.6f}", "-vf", "fps=30,scale=640:480:force_original_aspect_ratio=decrease,pad=640:480:(ow-iw)/2:(oh-ih)/2",
-        "-f", "rawvideo", "-pix_fmt", "rgb24", "-",
-    ]
-    encoder_command = [
-        "ffmpeg", "-y", "-loglevel", "warning",
-        "-f", "rawvideo", "-pix_fmt", "rgb24", "-s", f"{WIDTH}x{HEIGHT}", "-r", str(FPS), "-i", "-",
-        "-ss", f"{start_seconds:.6f}", "-t", f"{duration:.6f}", "-i", str(source_video),
-        "-map", "0:v:0", "-map", "1:a:0?", "-c:v", "libx264", "-preset", "medium", "-crf", "18",
-        "-pix_fmt", "yuv420p", "-c:a", "aac", "-b:a", "192k", "-shortest", "-movflags", "+faststart", str(output_video),
-    ]
-    decoder = subprocess.Popen(decoder_command, stdout=subprocess.PIPE)
-    encoder = subprocess.Popen(encoder_command, stdin=subprocess.PIPE)
-    if decoder.stdout is None or encoder.stdin is None:
-        raise RuntimeError("could not open FFmpeg pipes")
 
     title_font, label_font = _font(32, True), _font(17, True)
     value_font, small_font = _font(27, True), _font(14)
@@ -387,12 +430,8 @@ def render_clip(
     cell_binary = np.zeros(3)
     cell_mae = np.zeros(3)
     threshold = index.binary_threshold
-    try:
-        for offset in range(frame_count):
-            data = _read_exact(decoder.stdout, 640 * 480 * 3)
-            if len(data) != 640 * 480 * 3:
-                raise RuntimeError(f"source ended after {offset} of {frame_count} requested frames")
-            original = Image.fromarray(np.frombuffer(data, dtype=np.uint8).reshape(480, 640, 3))
+    with video_pipes(source_video, output_video, start_frame, frame_count) as (frames, sink):
+        for offset, original in enumerate(frames):
             queries, fine_targets = _queries(original, grid)
             absolute_frame = start_frame + offset
             result = matcher.match(queries, absolute_frame, fine_targets)
@@ -491,30 +530,9 @@ def render_clip(
                 sample = samples_dir / f"frame_{absolute_frame:05d}.png"
                 canvas.save(sample, optimize=True)
                 print(f"sample {sample}", flush=True)
-            encoder.stdin.write(np.asarray(canvas, dtype=np.uint8).tobytes())
+            sink.write(canvas.tobytes())
             if (offset + 1) % 15 == 0 or offset + 1 == frame_count:
                 print(f"render {offset + 1}/{frame_count}", flush=True)
-    except BaseException:
-        decoder.stdout.close()
-        try:
-            encoder.stdin.close()
-        except OSError:
-            pass
-        for process in (decoder, encoder):
-            if process.poll() is None:
-                process.terminate()
-            process.wait()
-        output_video.unlink(missing_ok=True)
-        raise
-    decoder.stdout.close()
-    try:
-        encoder.stdin.close()
-    except OSError:
-        pass
-    decoder_status = decoder.wait()
-    encoder_status = encoder.wait()
-    if decoder_status != 0 or encoder_status != 0:
-        raise RuntimeError(f"FFmpeg failed: decoder={decoder_status}, encoder={encoder_status}")
     elapsed = time.monotonic() - started
     matches = np.asarray(frame_matches)
     summary = {

@@ -6,7 +6,6 @@ from pathlib import Path
 import numpy as np
 
 from .features import (
-    BINARY_THRESHOLD,
     EDGE,
     FINE_ANGLES,
     FINE_PAD,
@@ -119,7 +118,7 @@ def _normalize(views: np.ndarray) -> np.ndarray:
     return np.clip(values, 0.0, 1.0)
 
 
-class FeatureIndex:
+class DescriptorIndex:
     """Solid descriptors (1x, exact flat search) plus edge descriptors (D4 8x, IVF-SQ search).
 
     Descriptor ids are global: ``[0, solid_count)`` are solids and the rest are edges.
@@ -127,18 +126,11 @@ class FeatureIndex:
     demand from the compact uint8 base views.
     """
 
-    def __init__(self, feature_path: Path):
-        bundle = np.load(feature_path)
-        if "schema_version" not in bundle or int(bundle["schema_version"][0]) != SCHEMA_VERSION:
-            raise RuntimeError("feature index schema is obsolete; rebuild it with the index command")
-        self.contrast = bundle["contrast"]
-        if not np.allclose(self.contrast, [LUMINANCE_LOW, LUMINANCE_HIGH]):
-            raise RuntimeError(
-                f"feature index uses obsolete luminance range {self.contrast.tolist()}; rebuild it with the index command"
-            )
-        self.base_views = bundle["views"].reshape(-1, 16, 16)
-        kinds = bundle["kinds"]
-        self.augment_d4 = bool(bundle["augment_d4"][0])
+    def __init__(
+        self, views: np.ndarray, kinds: np.ndarray, tile_ids: np.ndarray, binary_threshold: float, augment_d4: bool = True
+    ):
+        self.base_views = views.reshape(-1, 16, 16)
+        self.augment_d4 = augment_d4
         multiplier = 8 if self.augment_d4 else 1
         solid_base = np.flatnonzero(kinds != EDGE)
         edge_base = np.flatnonzero(kinds == EDGE)
@@ -153,21 +145,14 @@ class FeatureIndex:
                 else np.zeros(len(edge_base), dtype=np.uint8),
             ]
         )
-        self.binary_threshold = float(bundle["binary_threshold"][0])
-        self.fine_patches = bundle["fine_patches"] if "fine_patches" in bundle else None
-        self.fine_valid = bundle["fine_valid"] if "fine_valid" in bundle else None
+        self.binary_threshold = binary_threshold
+        self.fine_patches = None
+        self.fine_valid = None
         self.fine_row_of_base = np.full(len(kinds), -1, dtype=np.int32)
         self.fine_row_of_base[edge_base] = np.arange(len(edge_base), dtype=np.int32)
-        self.tile_ids = Mapped(bundle["tile_ids"], self.base_of)
-        self.paths = Mapped(bundle["paths"], self.base_of)
-        self.lons = Mapped(bundle["lons"], self.base_of)
-        self.lats = Mapped(bundle["lats"], self.base_of)
-        self.provinces = Mapped(bundle["provinces"], self.base_of)
-        self.elevations = Mapped(bundle["elevations"], self.base_of)
-        self.crops = Mapped(bundle["crops"], self.base_of)
+        self.tile_ids = Mapped(tile_ids, self.base_of)
         self.tile_classes = Mapped(np.asarray(["", "solid_dark", "solid_bright", "edge"])[kinds], self.base_of)
-        self.base_tile_count = int(bundle["base_tile_count"][0])
-        _, physical_of_base = np.unique(bundle["tile_ids"], return_inverse=True)
+        _, physical_of_base = np.unique(tile_ids, return_inverse=True)
         self.physical_indices = Mapped(physical_of_base.astype(np.int32), self.base_of)
         self.physical_count = int(physical_of_base.max()) + 1
         solid_physical = physical_of_base[solid_base]
@@ -177,6 +162,17 @@ class FeatureIndex:
     def _expanded(self, base_indices: np.ndarray) -> np.ndarray:
         views = self.base_views[base_indices]
         return _normalize(d4_variants(views) if self.augment_d4 else views)
+
+    def fine_windows(self, descriptors: np.ndarray, slots: np.ndarray) -> tuple[np.ndarray, np.ndarray] | None:
+        """Untransformed (candidate, angle, 36, 36) patches and their validity mask."""
+        if self.fine_patches is None:
+            return None
+        rows = self.fine_row_of_base[self.base_of[descriptors]]
+        selector = (rows[:, None], slots[None, :])
+        valid = self.fine_valid[selector]
+        if not valid.any():
+            valid = np.ones_like(valid)  # every window crosses a seam: score them anyway
+        return self.fine_patches[selector], valid
 
     def _build_faiss(self, solid_base: np.ndarray, edge_base: np.ndarray) -> None:
         import faiss  # type: ignore
@@ -254,6 +250,33 @@ class FeatureIndex:
         return np.where(indices >= 0, indices + self.solid_count, -1)
 
 
+class FeatureIndex(DescriptorIndex):
+    """China catalog metadata and optional stage-2 patches from the on-disk index."""
+
+    def __init__(self, feature_path: Path):
+        with np.load(feature_path) as bundle:
+            if "schema_version" not in bundle or int(bundle["schema_version"][0]) != SCHEMA_VERSION:
+                raise RuntimeError("feature index schema is obsolete; rebuild it with the index command")
+            self.contrast = bundle["contrast"]
+            if not np.allclose(self.contrast, [LUMINANCE_LOW, LUMINANCE_HIGH]):
+                raise RuntimeError(
+                    f"feature index uses obsolete luminance range {self.contrast.tolist()}; rebuild it with the index command"
+                )
+            super().__init__(
+                bundle["views"], bundle["kinds"], bundle["tile_ids"],
+                float(bundle["binary_threshold"][0]), bool(bundle["augment_d4"][0]),
+            )
+            self.fine_patches = bundle.get("fine_patches")
+            self.fine_valid = bundle.get("fine_valid")
+            self.paths = Mapped(bundle["paths"], self.base_of)
+            self.lons = Mapped(bundle["lons"], self.base_of)
+            self.lats = Mapped(bundle["lats"], self.base_of)
+            self.provinces = Mapped(bundle["provinces"], self.base_of)
+            self.elevations = Mapped(bundle["elevations"], self.base_of)
+            self.crops = Mapped(bundle["crops"], self.base_of)
+            self.base_tile_count = int(bundle["base_tile_count"][0])
+
+
 class TemporalMatcher:
     """Edge cells: IVF-SQ shortlist, stage-2 rotation/shift scoring, unique-tile assignment.
 
@@ -262,7 +285,7 @@ class TemporalMatcher:
 
     def __init__(
         self,
-        index: FeatureIndex,
+        index: DescriptorIndex,
         solid_top_k: int = 90,
         edge_top_k: int = 1,
         edge_std_threshold: float = 0.1,
@@ -418,7 +441,7 @@ class TemporalMatcher:
     def _loss(self, patches: np.ndarray, target: np.ndarray, target_bin: np.ndarray) -> np.ndarray:
         """MSE(raw/255, target) + lambda * binary mismatch rate over the trailing 32x32 axes."""
         mse = np.mean((patches.astype(np.float32) * (1.0 / 255.0) - target) ** 2, axis=(-2, -1))
-        mismatch = np.mean((patches >= BINARY_THRESHOLD) != target_bin, axis=(-2, -1))
+        mismatch = np.mean((patches >= self.index.binary_threshold) != target_bin, axis=(-2, -1))
         return mse + self.hybrid_binary_weight * mismatch
 
     @staticmethod
@@ -430,7 +453,9 @@ class TemporalMatcher:
                 out[chosen] = apply_d4(patches[chosen], transform)
         return out
 
-    def _stage2_ranked(self, target32: np.ndarray, candidates: np.ndarray) -> "EdgeRanking":
+    def _stage2_ranked(
+        self, target32: np.ndarray, valid: np.ndarray, windows: tuple[np.ndarray, np.ndarray]
+    ) -> "EdgeRanking":
         """Score each shortlisted tile over every fine rotation and shift; rank distinct tiles.
 
         Phase A scores all candidates at every rotation with the window unshifted. Phase B
@@ -439,16 +464,11 @@ class TemporalMatcher:
         window and the descriptor's D4 transform afterwards, exactly as the renderer does.
         """
         index = self.index
-        valid = candidates[candidates >= 0]
-        rows = index.fine_row_of_base[index.base_of[valid]]
         slot_ids = self.stage2_slots
-        raw = index.fine_patches[rows[:, None], slot_ids[None, :]]  # (n, angles, 36, 36), untransformed
-        slots = index.fine_valid[rows[:, None], slot_ids[None, :]]
-        if not slots.any():
-            slots = np.ones_like(slots)  # every window of every candidate crosses a seam: score them anyway
+        raw, slots = windows
         transforms = index.transforms[valid]
         target = target32.reshape(FINE_PATCH, FINE_PATCH)
-        target_bin = target * 255.0 >= BINARY_THRESHOLD
+        target_bin = target * 255.0 >= index.binary_threshold
         pad = FINE_PAD
         centre = self._d4_groups(raw[:, :, pad : pad + FINE_PATCH, pad : pad + FINE_PATCH], transforms)
         loss_a = np.where(slots, self._loss(centre, target, target_bin), np.inf)
@@ -555,18 +575,19 @@ class TemporalMatcher:
 
         # Edge cells first: rank each cell's distinct tiles, then give the hardest cells
         # (highest best loss) first pick, so no physical tile repeats within the frame.
-        use_fine = fine_targets is not None and index.fine_patches is not None
         edge_list = np.flatnonzero(edge_cells)
         rankings: dict[int, EdgeRanking] = {}
         shortlists: dict[int, np.ndarray] = {}
         if len(edge_list):
             shortlist = self.edge_shortlist(queries[edge_list])
             for offset, cell in enumerate(edge_list):
-                shortlists[int(cell)] = shortlist[offset]
+                candidates = shortlist[offset]
+                shortlists[int(cell)] = candidates
+                windows = index.fine_windows(candidates, self.stage2_slots) if fine_targets is not None else None
                 rankings[int(cell)] = (
-                    self._stage2_ranked(fine_targets[cell], shortlist[offset])
-                    if use_fine
-                    else self._l2_ranked(queries[cell], shortlist[offset])
+                    self._stage2_ranked(fine_targets[cell], candidates, windows)
+                    if windows is not None
+                    else self._l2_ranked(queries[cell], candidates)
                 )
         for cell in sorted(rankings, key=lambda c: -rankings[c].loss[0]):
             ranking = rankings[cell]

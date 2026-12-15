@@ -10,7 +10,7 @@ from .catalog import build_catalog, build_targeted_catalog, connect, plan_range
 from .features import append_features, build_features, diagnose_catalog
 from .geo import CHINA_GEOJSON_URL, ChinaProvinces, download_geojson
 from .matcher import BINARY_CANDIDATES, HYBRID_BINARY_WEIGHT
-from .render import render_clip
+from .render import FPS, render_clip
 from .targeted import PRESETS, sample_targeted, summarize_plan
 
 DEFAULT_VIDEO_URL = "https://www.youtube.com/watch?v=FtutLA63Cp8"
@@ -42,6 +42,19 @@ def download_video(data_dir: Path, url: str = DEFAULT_VIDEO_URL) -> Path:
     return merged
 
 
+def source_frame_count(source: Path) -> int:
+    """Count the actual output of the renderer's fps filter, including VFR input."""
+    result = subprocess.run(
+        ["ffmpeg", "-v", "error", "-nostats", "-progress", "pipe:1", "-i", str(source),
+         "-map", "0:v:0", "-vf", f"fps={FPS}", "-f", "null", "-"],
+        check=True, capture_output=True, text=True,
+    )
+    frames = [int(line.split("=")[1]) for line in result.stdout.splitlines() if line.startswith("frame=")]
+    if not frames or frames[-1] <= 0:
+        raise ValueError(f"No video frames in {source}")
+    return frames[-1]
+
+
 def add_common_paths(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--data-dir", type=Path, default=Path("data"))
     parser.add_argument("--geojson", type=Path, default=Path("data/china_provinces.geojson"))
@@ -50,9 +63,25 @@ def add_common_paths(parser: argparse.ArgumentParser) -> None:
 def make_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="badapple-china",
-        description="Render Bad Apple!! with a 4x4 grid of real satellite tiles from China.",
+        description="Render Bad Apple!! with satellite imagery of China or Mars.",
     )
     sub = parser.add_subparsers(dest="command", required=True)
+
+    mars = sub.add_parser("mars-color", help="render using the USGS Viking colour mosaic")
+    mars.add_argument("--data-dir", type=Path, default=Path("data/mars"))
+    mars.add_argument("--source-video", type=Path, help="full video (default: original panel in the bundled 5s preview)")
+    mars.add_argument("--full", action="store_true", help="render the entire local --source-video at 30 fps")
+    mars.add_argument("--start-frame", type=int, help="first frame (default 900)")
+    mars.add_argument("--end-frame", type=int, help="exclusive end frame (default 1050)")
+    mode = mars.add_mutually_exclusive_group()
+    mode.add_argument("--detail", action="store_true", help="preserve 4:3 and subdivide contour cells into smaller crops")
+    mode.add_argument("--terrain", action="store_true", help="4:3 contours with changing terrain and named crater close-ups")
+    mode.add_argument("--atlas", action="store_true", help="4K strict 8x8: one continuous native crop per cell, map and globe")
+    mode.add_argument("--adaptive", action="store_true", help="4K 8x8 fields, split only silhouette cells to 16x16 with gutters")
+    mode.add_argument("--quadtree", action="store_true", help="1080p: merge flat terrain, split silhouettes up to 64x64")
+    mode.add_argument("--quadtree-static", action="store_true", help="1080p: adaptive grid without timed terrain changes")
+    mars.add_argument("--output", type=Path)
+    mars.add_argument("--samples-dir", type=Path)
 
     geo = sub.add_parser("download-geo", help="download China province boundaries")
     geo.add_argument("--geojson", type=Path, default=Path("data/china_provinces.geojson"))
@@ -197,8 +226,30 @@ def make_parser() -> argparse.ArgumentParser:
 
 
 def main() -> None:
-    args = make_parser().parse_args()
-    if args.command == "download-geo":
+    parser = make_parser()
+    args = parser.parse_args()
+    if args.command == "mars-color":
+        from .mars import render_mars
+
+        version = next((name for name in ("quadtree_static", "quadtree", "adaptive", "terrain", "detail") if getattr(args, name)),
+                       "refined64" if args.atlas else "fine")
+        if args.full:
+            if not args.source_video or not args.source_video.is_file():
+                parser.error("--full requires an existing --source-video")
+            if args.start_frame is not None or args.end_frame is not None:
+                parser.error("--full cannot be combined with --start-frame or --end-frame")
+            start, end = 0, source_frame_count(args.source_video)
+            filename = f"mars_color_{version}_full.mp4"
+        else:
+            start = 900 if args.start_frame is None else args.start_frame
+            end = 1050 if args.end_frame is None else args.end_frame
+            filename = f"prototype_mars_color_{version}_{start}_{end}.mp4"
+        output = args.output or Path("output") / filename
+        samples = args.samples_dir or Path(f"output/samples_mars_color_{version}{'_full' if args.full else ''}")
+        render_mars(args.data_dir, args.source_video, output, samples, start, end,
+                    detail=args.detail, terrain=args.terrain, atlas=args.atlas, adaptive=args.adaptive,
+                    quadtree=args.quadtree or args.quadtree_static, cycle_terrain=not args.quadtree_static)
+    elif args.command == "download-geo":
         print(download_geojson(args.geojson, args.url))
     elif args.command == "scrape":
         download_geojson(args.geojson)

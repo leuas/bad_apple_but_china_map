@@ -259,9 +259,9 @@ def sample_tiles(
     return list(found.values())
 
 
-def haversine_km(a: tuple[float, float], b: tuple[float, float]) -> float:
+def haversine_km(a: tuple[float, float], b: tuple[float, float], radius_km: float = 6371.0088) -> float:
     lon1, lat1 = map(math.radians, a)
     lon2, lat2 = map(math.radians, b)
     dlon, dlat = lon2 - lon1, lat2 - lat1
     value = math.sin(dlat / 2) ** 2 + math.cos(lat1) * math.cos(lat2) * math.sin(dlon / 2) ** 2
-    return 6371.0088 * 2 * math.asin(min(1.0, math.sqrt(value)))
+    return radius_km * 2 * math.asin(min(1.0, math.sqrt(value)))
