@@ -63,7 +63,7 @@ def add_common_paths(parser: argparse.ArgumentParser) -> None:
 def make_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="badapple-china",
-        description="Render Bad Apple!! with satellite imagery of China, Mars or the Sun.",
+        description="Render Bad Apple!! with satellite imagery of China, Mars, the Sun or Earth's weather.",
     )
     sub = parser.add_subparsers(dest="command", required=True)
 
@@ -110,6 +110,20 @@ def make_parser() -> argparse.ArgumentParser:
     motion.add_argument("--event")
     motion.add_argument("--frames", type=int)
     motion.add_argument("--limit", type=int, default=5)
+
+    weather = sub.add_parser("weather-video", help="V6-A Earth Weather, default frames 900–1049")
+    weather.add_argument("--data-dir", type=Path, default=Path("data/weather"))
+    weather.add_argument("--output-dir", type=Path, default=Path("output/weather_v1"))
+    experiments = weather.add_mutually_exclusive_group()
+    experiments.add_argument("--pacific", action="store_true", help="Himawari-9 multi-event RGB and motion controls")
+    experiments.add_argument("--flow", action="store_true", help="V3: contour retrieval and local flow-limited RGB cameras")
+    experiments.add_argument("--joint", action="store_true", help="V4: stable clouds, fine contours and coordinated seams")
+    experiments.add_argument("--scenes", action="store_true", help="test V4 on six independent three-second scenes")
+    experiments.add_argument("--v5", action="store_true", help="test motion-aware V5 on the same six scenes")
+    experiments.add_argument("--continuous", action="store_true", help="continuous V5 preview, frames 900–1799")
+    experiments.add_argument("--full", action="store_true", help="render the entire local video with V5")
+    weather.add_argument("--source-video", type=Path, default=Path("data/bad_apple_source.mp4"))
+    weather.add_argument("--wall-only", action="store_true", help="render only the weather wall(s)")
 
     mars = sub.add_parser("mars-color", help="render using the USGS Viking colour mosaic")
     mars.add_argument("--data-dir", type=Path, default=Path("data/mars"))
@@ -364,6 +378,42 @@ def main() -> None:
         from .sun import render_sun
 
         render_sun(args.source_video, args.output_dir, args.data_dir, args.max_grid, args.start_frame, args.end_frame)
+    elif args.command == "weather-video":
+        from .weather import weather_video
+
+        out = args.output_dir
+        if args.full:
+            from .weather_full import full_video
+
+            if args.wall_only or not args.source_video.is_file():
+                parser.error("weather --full requires an existing --source-video and does not support --wall-only")
+            if out == Path("output/weather_v1"):
+                out = Path("output/weather_full")
+            full_video(args.data_dir, args.source_video, out)
+            return
+        if args.continuous:
+            from .weather_long import continuous
+
+            if args.wall_only:
+                parser.error("--continuous cannot be combined with --wall-only")
+            if out == Path("output/weather_v1"):
+                out = Path("output/weather_30s")
+            continuous(args.data_dir, args.source_video, out)
+            return
+        if args.scenes or args.v5:
+            from .weather_scenes import generalization
+
+            if args.wall_only:
+                parser.error("scene tests cannot be combined with --wall-only")
+            if out == Path("output/weather_v1"):
+                out = Path("output/weather_v5" if args.v5 else "output/weather_scenes")
+            generalization(args.data_dir, args.source_video, out, adaptive=args.v5)
+            return
+        if out == Path("output/weather_v1"):
+            version = 4 if args.joint else 3 if args.flow else 2 if args.pacific else 1
+            out = Path(f"output/weather_v{version}")
+        weather_video(args.data_dir, args.source_video, out, wall_only=args.wall_only,
+                      pacific=args.pacific, flow=args.flow, joint=args.joint)
     elif args.command == "mars-color":
         from .mars import render_mars
 

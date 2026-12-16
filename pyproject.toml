@@ -18,7 +18,8 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
-dev = ["pytest>=8.0"]
+weather = ["h5py>=3.11", "opencv-python-headless>=4.10"]
+dev = ["pytest>=8.0", "h5py>=3.11", "opencv-python-headless>=4.10"]
 
 [project.scripts]
 badapple-china = "badapple_china.cli:main"

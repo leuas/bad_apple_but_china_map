@@ -208,6 +208,31 @@ The Mars quadtree uses both frames of a pair to decide whether to split (default
 - `catalog.json`: ordered observations, URLs, timestamps and SHA-256. Each `frames.jsonl` record includes `focus` and `crops` (`[left,top,right,bottom,x,y,width,index,t]`). Boxes are exclusive-end, relative to `(34,60)`. Crop `width × (3*width/4)` at `(x,y)` in observation `index` (zero-based); mirror horizontally for `t >= 4`, rotate `(t % 4)*90°` counterclockwise, resize with Pillow Lanczos, then inset each edge by 1 px. Compare against PNG, not lossy H.264.
 - `summary.json`: pre-gutter full-resolution dark/light IoU and binary agreement (source 128, solar 63), mismatch within a 7×7 neighbourhood of a source transition, and timings. Mean run length counts uninterrupted appearances of the exact same box, crop, transform and next observation. Replacement rate excludes splits and merges. Static-region luma MAD compares only unchanged target masks in continuing boxes, excluding gutters; this includes sensor and JPEG noise and is not a physical velocity.
 
+## V6-A Earth Weather
+
+With `curl`, `ffmpeg` and `ffprobe` on PATH, install `pip install -e '.[weather]'`, then run
+`python -m badapple_china.cli weather-video --source-video /path/to/local.mp4`.
+This independent experiment uses consecutive NOAA GOES-16 visible observations during Hurricane Milton.
+The default preview renders frames 900–1049, with fixed and moving cameras on the same strict 8×8 grid.
+Add `--pacific` for the second experiment: four Himawari-9 weather sequences, fixed/linear/smooth
+paths and a paired visible RGB control under `output/weather_v2/`. Alternatively use `--flow` for
+nine AHI windows, contour retrieval and flow-limited RGB cameras under `output/weather_v3/`.
+Use `--joint` to reuse that atlas with whole-shot exposure screening, narrow-feature
+scoring and joint selection of neighboring camera paths under `output/weather_v4/`.
+All four modes accept `--wall-only`.
+Use `--scenes` instead to test unchanged V4 settings on six other three-second intervals.
+`output/weather_scenes/compare.mp4` compares the original and the weather panel side by side.
+`--v5` runs the same six tests with synchronized reversal cuts, motion-aware scheduling
+and component weighting. Results go to `output/weather_v5/`; keep the sibling V4 results
+to also generate `v4_vs_v5.mp4` and `comparison.json`.
+Use `--continuous` for one 30-second V5 sequence (frames 900–1799). This is a
+single timeline with resumable shot selection and encoding, not the six-scene reel.
+Outputs are under `output/weather_30s/`.
+For the complete V5 render, run `python -m badapple_china.cli weather-video --full --source-video /path/to/local.mp4`.
+This writes `output/weather_full/joint.mp4` (1080p HUD), `joint_clean.mp4` (1280×960 mosaic),
+and a lower-bitrate `preview.mp4`. Rerun the same command to resume a stopped render.
+See [WEATHER.md](WEATHER.md) for the source survey, display rule, outputs, trajectory format and metrics.
+
 ## Mars colour previews
 
 After installing the dependencies below, run `python -m badapple_china.cli mars-color --quadtree-static` from the repository root with `curl` and FFmpeg on PATH. This generates a five-second preview from the bundled China clip. Generated Mars videos, samples and summaries stay local under `output/`.
