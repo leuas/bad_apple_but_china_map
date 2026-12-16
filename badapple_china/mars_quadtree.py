@@ -38,24 +38,38 @@ class Leaf:
         return self.col * W, self.row * H, (self.col + self.span) * W, (self.row + self.span) * H
 
 
-def partition(luma: np.ndarray) -> list[Leaf]:
+def partition(luma: np.ndarray, max_grid: int = GRID, *, adjacent=None) -> list[Leaf]:
     """Stop at the first uniform ancestor. A uniform frame is one uninterrupted crop."""
-    light = (luma >= 128).reshape(GRID, H, GRID, W)
+    if not 1 <= max_grid <= GRID or max_grid & (max_grid - 1):
+        raise ValueError("max_grid must be a power of two up to 64")
+    unit = GRID // max_grid
+    light = (luma >= 128).reshape(max_grid, H * unit, max_grid, W * unit)
     tones = np.where(light.all(axis=(1, 3)), 1, np.where(light.any(axis=(1, 3)), EDGE, 0))
+    if adjacent is not None:
+        # Keep the partition for a pair of frames, not their pixel values. A
+        # node may merge only if it is uniform in both frames (either tone).
+        other = (adjacent >= 128).reshape(light.shape)
+        other_tones = np.where(other.all(axis=(1, 3)), 1, np.where(other.any(axis=(1, 3)), EDGE, 0))
     leaves = []
 
     def visit(col: int, row: int, span: int):
         block = tones[row:row + span, col:col + span]
         tone = int(block[0, 0])
-        if span == 1 or (tone != EDGE and np.all(block == tone)):
-            leaves.append(Leaf(col, row, span, tone))
+        uniform = tone != EDGE and np.all(block == tone)
+        if adjacent is not None:
+            second = other_tones[row:row + span, col:col + span]
+            uniform = uniform and second[0, 0] != EDGE and np.all(second == second[0, 0])
+            if tone != second[0, 0]:
+                tone = EDGE
+        if span == 1 or uniform:
+            leaves.append(Leaf(col * unit, row * unit, span * unit, tone))
             return
         half = span // 2
         for y in (row, row + half):
             for x in (col, col + half):
                 visit(x, y, half)
 
-    visit(0, 0, GRID)
+    visit(0, 0, max_grid)
     return leaves
 
 
@@ -209,9 +223,9 @@ class QuadtreeMosaic:
         return panel, leaves, sources, (i, "TERRAIN SAMPLE", lat, lon)
 
 
-def draw_sheet(panel: Image.Image, leaves: list[Leaf]) -> Image.Image:
+def draw_sheet(panel: Image.Image, leaves: list[Leaf], colour=(18, 16, 17)) -> Image.Image:
     """Inset every leaf equally, including at T-junctions between different scales."""
-    sheet = Image.new("RGB", SIZE, (18, 16, 17))
+    sheet = Image.new("RGB", SIZE, colour)
     pad = GAP // 2
     for leaf in leaves:
         x, y, right, bottom = leaf.box

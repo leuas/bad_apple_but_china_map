@@ -258,15 +258,22 @@ def _frames(stream, count: int):
 @contextmanager
 def video_pipes(
     source_video: Path, output_video: Path, start_frame: int, frame_count: int, crop: str = "",
-    *, size: tuple[int, int] = (WIDTH, HEIGHT),
+    *, size: tuple[int, int] = (WIDTH, HEIGHT), frame_pts: float | None = None,
 ):
     """Decode 640x480 frames and mux the same source interval's audio into the composite."""
     if source_video.resolve() == output_video.resolve():
         raise ValueError("source and output videos must be different")
     output_video.parent.mkdir(parents=True, exist_ok=True)
-    start_seconds = start_frame / FPS
+    start_seconds = start_frame / FPS if frame_pts is None else frame_pts
     duration = frame_count / FPS
     filters = [f"fps={FPS}"]
+    seek = ["-ss", f"{start_seconds:.6f}"]
+    if frame_pts is not None:
+        # Exact decoded frame numbers, even when the first video PTS is nonzero.
+        # Only the audio seeks by time. Reset video timestamps to the output clock.
+        seek = []
+        filters = [f"trim=start_frame={start_frame}:end_frame={start_frame + frame_count}",
+                   f"settb=1/{FPS}", "setpts=N"]
     if crop:
         # The bundled 4:3 inset is rounded to 277x208. Padding it would create a
         # one-pixel black stripe and trigger false contour splits along the entire edge.
@@ -274,7 +281,7 @@ def video_pipes(
     else:
         filters.extend(["scale=640:480:force_original_aspect_ratio=decrease", "pad=640:480:(ow-iw)/2:(oh-ih)/2"])
     decoder_command = [
-        "ffmpeg", "-loglevel", "error", "-ss", f"{start_seconds:.6f}", "-i", str(source_video),
+        "ffmpeg", "-loglevel", "error", *seek, "-i", str(source_video),
         "-t", f"{duration:.6f}", "-vf", ",".join(filters), "-f", "rawvideo", "-pix_fmt", "rgb24", "-",
     ]
     encoder_command = [

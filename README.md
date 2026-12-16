@@ -2,6 +2,212 @@
 
 An end-to-end Python pipeline that recreates **Bad Apple!!** at 30 fps with a 4×4 grid of real satellite tiles whose centers lie inside China. The 1920×1080 composite includes the source frame, an orange descriptor-difference map, a China Albers radar, and live geographic/match statistics.
 
+## V5-E — one nonuniform layout for the full five-second preview
+
+Requires the completed V5-D2 experiment, the same local video and cached AIA observations. No download.
+
+```bash
+python -m badapple_china.cli sun-camera all --layout --source-video "$source_video"
+```
+
+`output/sun_v5e/` contains the HUD master `e.mp4`, `e/main.mp4`, `layout.png`, the D2 vs E `comparison.mp4`, `details.mp4` (original and decoded closeups at 10 fps), `paths.mp4` and `report.json`. As with V5-B, use `plan`, `render` or `review` to run individual stages. Planning and rendering refuse to overwrite finished work.
+
+The planner ranks the 8×8 reference cells by thin features and decoded D2 errors over frames 900–1049. It merges quiet 2×2 groups only if their mean and peak foreground coverage are low. It spends the recovered budget and up to 100 total tiles on fixed 80×60 cells. Unchanged 160×120 cells retain D2's original observations, cuts and poses. Each new 320×240 background cell holds one observation sequence throughout. Each small cell gets its own timeline. New simultaneous crops cannot repeat the same date and base field, even at different times. No seams appear or disappear.
+
+`plan.json` stores `[col,row,span]` in 20×15 layout units. The order is the cell ID. In `e/frames.jsonl`, each `camera.affine` maps the actual local tile coordinates to 2048-wide detector coordinates. Paths use the 160×120 reference coordinate system; multiply translations by tile width / 160 for output pixels. For the detail comparison both sets of gutters are excluded. Compare `replacement_area` alongside raw cut counts: the layouts have different numbers and sizes of cells.
+
+## V5-D and D2 — fine contours, still 64 cells
+
+Run after V5-C using the same local source and 171 Å archive:
+
+```bash
+python -m badapple_china.cli sun-camera all --detail --source-video "$source_video"
+python -m badapple_china.cli sun-camera all --ridges --source-video "$source_video"
+```
+
+The first command writes `output/sun_v5d/` (`d.mp4`, `d/main.mp4`), the second uses that plan and writes `output/sun_v5d2/` (`d2.mp4`, `d2/main.mp4`). The `plan`, `render`, `review` stages can also be run separately. Each `comparison.mp4` and `details.mp4` uses **V5-C** as the reference. The latter shows the original and two decoded panels at 10 fps; all annotations are outside the rendered mosaic. `paths.mp4` shows real and camera-only motion separately.
+
+D scores continuous tracks on 64×48 target descriptors using a 1024-wide observation pyramid level. Thin strokes and gaps receive extra weight. The fit regularizes velocity and acceleration over the entire trajectory, and enforces the same pose limits as B3. A neighboring brightness reference, highlight penalty and texture preference rank candidate **shots**, never modify RGB. The baseline is always feasible. Whole-shot joins can span up to four adjacent takes and 60 frames; a bad join is rejected rather than forced.
+
+D2 searches for bright ridges and dark channels using signed center-surround descriptors from additional spatial and time samples of the same archive. It reopens difficult takes only. Within long high-error takes, rapid target changes may propose additional cuts with a minimum duration of four frames and an edit penalty. Neither pass subdivides a cell. The 64×48 and 16×12 arrays are for candidate scoring only.
+
+`report.json` includes the definitions of decoded thin-feature agreement, interior highlights, adjacent brightness differences, and the status of each weak V5-C interval. Thin-feature agreement measures pixel classifications, **not** how many fingers are recognizable; inspect the slow comparison before choosing a version.
+
+## V5-C — coordinated motion, fixed 8×8
+
+Requires the original video and completed V5-A/B3 experiments below. No new downloads.
+
+```bash
+python -m badapple_china.cli sun-camera all --ensemble --source-video "$source_video"
+```
+
+`--ensemble` selects `output/sun_v5c/` for the same `plan`, `render`, and `review` stages. Start with `comparison.mp4` (B3 left, C right), `c/main.mp4`, `merges.mp4` (all joined windows at 10 fps, orange marks the old cuts), and `paths.mp4` (source, time-only, camera-only and combined motion). `c.mp4` is the five-second HUD master.
+
+The planner keeps B3 as a feasible starting point. It compares successive observations **through the same pose** before rewarding sustained structure change, discounts camera-dominated tracks and penalizes exposure spikes. These are selection scores only. Candidates must stay close to B3's whole-shot shape cost. Four-connected neighbors share target motion only with supported, similarly directed contours; the planner does not recognize body parts. Three alternating sweeps optimize each cell's complete edit sequence against its neighbors' proposed screen flow. B3 cuts can be removed, never added or shifted. A merge joins up to three shots within 36 frames, including at least one of seven frames or fewer, using one uninterrupted observation clock.
+
+`report.json` compares against the unmodified B3 movie. `neighbors.matched` measures identical neighboring tile/time pairs on both **decoded** outputs, excluding weak flow and cut-crossing triples. Opposed means more than 90° apart. Check `c/attribution.json` separately: improved screen-flow agreement is not evidence of intrinsic solar motion. The V5-B coordinate, camera and attribution conventions below also apply here.
+
+## V5-B — continuous camera, fixed 8×8
+
+Requires the V5-A files below, the same motion index and the original local MP4. No network access or additional packages required.
+
+```bash
+python -m badapple_china.cli sun-camera all --source-video "$source_video"
+```
+
+`plan`, `render` and `review` are also individual stages. Planning and rendering refuse to replace completed experiments. Review regenerates derived comparisons and reports only. All outputs live under `output/sun_v5b/`. The shared raster pass groups jobs by exposure, using about 2.1 GiB of temporary memory-mapped files.
+
+* B1 reuses the V5-A edit points, searches separate limb and non-limb indices, and fits a constant-velocity translation to each whole shot. B2 keeps B1's exposures and cuts but also fits small changes of angle and isotropic zoom. The fixed mirror may differ between shots, never during one.
+* B3 additionally searches cubic trajectories and fits target contour velocities after estimating natural drift. Dynamic programming can join up to three adjacent V5-A shots (at most 26 frames for a merge, including a shot of at most eight frames). It can also keep the previous solution. The search is approximate, not an exhaustive optimum. Background and near-uniform holds preferentially retain V5-A framing.
+* Travel is limited to 4 output pixels/frame, or 8 for a rapid silhouette change, with acceleration at most 1.25 pixels/frame². Relative angle stays within ±7.5° and changes by at most 1°/frame. Zoom stays in [0.9, 1.1], with native-to-output magnification at most 1.25. Every sampled footprint must pass the event mask and border checks. These masks reject persistently black regions, not all possible scientific data defects.
+
+Each `b*/frames.jsonl` row has 64 parallel `crops`, `events`, `ids`, and `camera` entries. Crops give destination edges, **base** native x/y/width, event-local exposure index and D4. The exact inverse map `camera.affine = [a,b,c,d,e,f]` takes output tile edge coordinates `(u,v)` to native `(a*u+b*v+c,d*u+e*v+f)` including mirror. Zero poses use the V5-A crop plus Lanczos, moving poses use Pillow bicubic sampling. Shot offsets are zero-based, half-open from frame 900; `shots.json` uses 1024-space base rectangles and paths `[dx,dy,angle_deg,zoom]` in base screen pixels. `catalog.json` maps event/index to UTC, JPEG, URL and SHA-256.
+
+`report.json` compares all four versions with a common decoded optical-flow method, including a matched-support subset. `visual.json` measures the decoded HUD mosaic; a continuation is a single tracked shot and clock, not necessarily a fixed view. For `attribution.json`, let A be the previous tile, H the current observation with the previous pose, B the current tile. Measure |H−A| and |B−H| separately. Their magnitudes need not add to |B−A|; the reported shares split the actual delta in their ratio per pixel, with all changes at cuts assigned to switching. This is a diagnostic convention, not a physical decomposition. `mostly_static_texture` flags camera-dominant shots with less than one luma unit of mean solar change. `paths.mp4` shows both frozen-time and locked-camera controls at 10 fps; `camera_ab.mp4` holds B3 exposures and cuts fixed while toggling tracking.
+
+## Strict 8×8 Sun wall
+
+After building the motion library below, run:
+
+```bash
+python -m badapple_china.cli sun-library eight --source-video "$source_video"
+python -m badapple_china.cli sun-library eight-review
+```
+
+`output/sun_8x8/eight.mp4` is a separate 900–1049 preview. Every frame uses exactly 64 fixed 160×120 rectangles. No quadtree, subdivision or interior stitching. Each rectangle is one crop from one observation, trimmed by a pixel along each side. `eight-review` verifies all 150 layouts and exports `main.mp4` and a comparison with the existing `output/sun_motion_library/specialists.mp4`.
+
+Instead of deciding every frame, each cell gets a timeline of shots minimizing shape variance plus a cut cost. A shot lasts at least four frames; there is no maximum hold within the preview. Adjacent, co-moving contour samples share a direction estimate. The surrounding change in foreground area guides a soft material preference, not semantic identification of body parts. Short front detections seed larger real fields of view, at least 128 native pixels wide. Candidate shots must fit entirely inside a single observation sequence. `eight/shots.json` records zero-based cell, half-open preview offsets, action preference, chosen pool and region motion. `frames.jsonl` records actual source geometry, IDs and per-frame vectors.
+
+## Seven solar motion pools — searchable 171 Å video library
+
+Requires the event cache and V4-D (`fronts`) below. All sources are NASA/SDO/AIA 171 Å false-colour observations from Helioviewer. New event references: [June 2011 eruption and fallback](https://svs.gsfc.nasa.gov/3839/), [September 2017 limb event](https://svs.gsfc.nasa.gov/4491/). The old eight-hour June listing was decimated. Two-hour listings give two usable June windows that are **never joined**. The additional 36 s August 2012 sequence partly overlaps the original 72 s sequence; the cache reuses matching observation IDs.
+
+```bash
+python -m badapple_china.cli sun-library collect
+python -m badapple_china.cli sun-library index
+python -m badapple_china.cli sun-library list --tag return --limit 5
+python -m badapple_china.cli sun-library export --tag filament --event 20120831-fast --frames 12
+python -m badapple_china.cli sun-library preview
+python -m badapple_china.cli sun-library render --source-video "$source_video"
+python -m badapple_china.cli sun-library review
+```
+
+`data/sun/events/motion_library/clips.sqlite` contains one row per tag and window, not independent MP4 copies. `event` and zero-based `start` address `catalog.json`; take the next `frames` consecutive exposures. `(x,y,width)` is a fixed 4:3 rectangle in **2048 px JPEG coordinates**. `export` writes the best candidate matching the filters and a JSON sidecar. Scores are relative within a tag. Overlapping windows, repeated tags and cadences are not independent physical events.
+
+| Tag | Visual selection, not a physical diagnosis | Intended use |
+|---|---|---|
+| `filament` | August 2012 filament event sector, moving intensity boundary | appearance / sweeping gestures |
+| `outflow` | Near the limb, outward crossing-time gradient | hair / skirt edges |
+| `return` | Inward propagation during June 2011 fallback interval | descending / retracting contours |
+| `dimming` | Propagating fall in mean Y of more than 30 | disappearance |
+| `expansion` | Repeated, supported positive optical-flow divergence | expanding shapes |
+| `loops` | Stable bright textured patches with low clipping | figure interior |
+| `corona` | Faint textured fields outside the disk | dark background |
+
+The first four pools contain 5–12-frame fronts; the other three cover 24–150-frame fields. Tags describe **candidate** motion: propagation of light or a dark feature does not establish plasma trajectory or magnetic topology. The 12 fps `output/sun_motion_library/library.mp4` shows 60 successive observations of a wider fixed field for each exemplar. Gold bars mark indexed intervals. `library.json` gives the exact crops and observation IDs.
+
+`specialists.mp4` is a 150-frame controlled test, not a full MV. Keep V4-D's grid and previous front replacements locked. Search the four short pools for additional whole-run joins, leaving the longer interior and background tracks alone. `comparison.mp4` shows V4-D on the left and the new result on the right. `specialists/closeups.mp4` slows down five edited cells. `specialists/transitions.json` counts all detected transitions in the decoded result, including inherited ones. `specialists/fronts.json` lists only newly changed windows. As in previous modes the held clips and all color pixels are real observations, not motion-compensated imagery.
+
+## Fast solar fronts — five-second V4-C follow-up
+
+```bash
+python -m badapple_china.cli sun-events fronts --source-video "$source_video"
+python -m badapple_china.cli sun-events front-review
+```
+
+Requires the existing V4-C manifest, movie and event bank. `output/sun_v4/fronts.mp4` replays the same grid and clocks except where a **single fixed crop** can replace two or more complete runs. Search every possible start within one event for 5–12 consecutive samples. Fit crossing time versus location to reject simultaneous flashes, then match a sequence of spatial patterns with fixed reflections, not reversed playback. Reserve non-overlapping time ranges per destination and restrict simultaneous reuse of the same source neighbourhood. Counts in `fronts/fronts.json` include overlapping windows, not unique eruptions.
+
+`front-review` checks that no new cuts or grid changes were introduced. It writes `fronts/transitions.json` using the V4 source and decoded brightness criteria, the music-backed `main.mp4`, and magnified decoded cell comparisons (`examples.png`, `closeups.mp4` at 10 fps for inspection). Crossing-time fits detect apparent motion of an intensity boundary, not a measurement of plasma speed.
+
+## Sun V3-E / V4 — event bank and image-plane motion
+
+Requires the earlier V3 `motion` cache, V3-D render and local 30 fps original. These are **preview experiments only**. From the project root, using the existing Python environment:
+
+```bash
+source_video="/path/to/original.mp4"
+python -m badapple_china.cli sun-events collect
+python -m badapple_china.cli sun-events survey
+for stage in e1 e2 e3 e4 e4_short a b c compare; do
+  python -m badapple_china.cli sun-events "$stage" --source-video "$source_video" || break
+done
+python -m badapple_china.cli sun-events report
+```
+
+Rendered directories are protected against accidental rerenders. `collect` resumes validated JPEGs under `data/sun/events/`, with a 3.6 GB archive ceiling and 5 GB free-space floor. It reads time listings and requests actual 2048 px colour derivatives of 4096 px observations by ID (not enlarged 1024 px images). See [SDO attribution terms](https://sdo.gsfc.nasa.gov/gallery/copyright) and [Helioviewer](https://api.helioviewer.org/docs/v2/api/index.html). All footage is **NASA/SDO/AIA 171 Å false colour**. Event references:
+
+- [2012-08-31 filament](https://svs.gsfc.nasa.gov/11095), [2017-09-06 X9.3](https://science.nasa.gov/svs/a-powerful-sequence-of-flares-start-september-2017/)
+- [2024-05-10 X3.9](https://svs.gsfc.nasa.gov/5286), [2024-05-14 X8.7](https://svs.gsfc.nasa.gov/14592/), [2024-10-03 X9.0](https://svs.gsfc.nasa.gov/14701/)
+
+The two May flares are separate events from the same active region, not two unrelated solar regions. Reject the decimated June 2011 listing. Each event uses an independent regular UTC grid (72 or 144 s, nearest exposure within 18 s; additional step tolerance in `sun_events.clock`). These are sampled time series, not every detector exposure. A discontinuity fails acquisition rather than silently crossing a gap. `survey` uses fixed fields, and reuses the V3 four-speed control. `survey.json` records measured brightness, saturation, structural changes and temporal second differences. The latter is a jump proxy, not an instrument noise measurement.
+
+- `output/sun_v3_e/`: E1 replays D's exact boxes and IDs at double spatial resolution. E2 uses all five events at nominal 288 s, E3 uses May 10 at 144 s, both reduced to 1024 for display. Windows and starts differ, so only E1 strictly isolates resolution. E4 uses all five at 2048 with their event-specific cadences. E1–3, E4_short and V4-A/B run on `[932,956)` with a fresh grid; E4 and V4-C use `[900,1050)`.
+- `output/sun_v4/`: A reranks by motion, B searches for natural luminance transitions, C also scores motion coherence between neighbors. The V3-D matching geometry is normalized to 1024. Retrieval and confidence analysis use 512-wide luma, while displayed crops come from the actual RGB disks via a bounded LRU. Manifest `events`, `ids`, `resolutions` and `flow` parallel `crops`. Positions are in display-source pixels and `index` refers to the matching `catalog.json` event. The HUD clock is specific to the detail inset.
+- Target flow measures **contour-normal** displacement, not tangential motion inside a flat silhouette. Flow on transformed 16×12 source samples is robust Lucas–Kanade over two successive intervals. Contrast, conditioning, residual and temporal agreement gate the estimate. No registration or optical warping is applied. The vectors include apparent motion from solar rotation and any residual pointing drift; they do not establish plasma velocity. Motion matching can only choose an existing clip. Transition claims require both the measured source and decoded output to cross threshold in an uninterrupted window, not just a promising candidate.
+- `compare` exports comparison PNGs, a synchronized four-panel MP4, main-only videos and an arrow diagnostic. `report` writes `report.md` and `results.json`. Every experiment includes decoded `visual.json` metrics and heatmaps, `summary.json` with timings and flow coverage, `frames.jsonl` and `verification.json`. Decoder metrics exclude both frames' seams for transitions. Pre-gutter IoU and edge scores are preserved separately. Peak RSS is measured for Python, not external FFmpeg. Timing varies with concurrent experiments.
+
+## Sun V3-C / D — quiet background and golden silhouette
+
+The two experiments use **the same 200 observations** as V3-B. Run the V3 `motion` stage below first if `output/sun_v3/motion.json` or its image cache is missing. The comparison needs the existing B preview, and the five-way audit also needs V2 and A. No full-video option is provided.
+
+```bash
+source_video="/path/to/original.mp4"
+python -m badapple_china.cli sun-cd c --source-video "$source_video"
+python -m badapple_china.cli sun-cd d --source-video "$source_video"
+python -m badapple_china.cli sun-cd compare --source-video "$source_video"
+python -m badapple_china.cli sun-cd metrics --source-video "$source_video"
+```
+
+Use a fresh `--output-dir` (default `output/sun_v3_cd/`) for each experiment, shared by its four stages. The C/D folders include the original and main-only PNG samples, `summary.json`, `frames.jsonl` and `catalog.json`. Indices reference that catalog's `observations`, using the crop format below. The HUD always shows the original, non-inverted Bad Apple frame. The `compare` stage produces music-backed `v3_c_main.mp4`, `v3_d_main.mp4`, and `comparison_bcd.mp4` plus a frame-944 triptych and a separate green/red/blue motion diagnostic.
+
+- **C** keeps the original target polarity. Prefer stable bright fields and low-contrast dark regions. **D** inverts the matching target globally, not the solar imagery. Prefer active, bright interiors with few dark holes and a faint off-limb background. Both score luminance tails, temporal variation, texture, opposite-tone area and connected components. All display pixels inside seams come from one ungraded published colour crop.
+- 8×8 roots split near persistent boundaries. Split a 32×32-level cell to 64×64 only for repeated multiple crossings; a single diagonal can use a natural solar limb instead. Children try an exact subrectangle of the advancing parent where representable. Merges are delayed, with old clocks advancing while hidden. Held clips are checked for spatial errors. New contour tracks use FAISS retrieval, then fixed shifts and multi-frame directional/shape scoring. The selection accounts for native crop overlap, time overlap, neighbourhood tone and source concentration regardless of reflection.
+- The Helioviewer JPEGs are display derivatives, **not** calibrated sky or pixel-validity maps. The disk radius is roughly 396 px in a 1024 px image. D favours fields wholly beyond 400 px. Exclude a 12 px detector border and any rectangle containing a pixel with zero luma in every observation. This avoids permanently black padding, but cannot prove the validity of every individual dark sample. No generated black fill is used inside the tiles.
+- `{v2,a,b,c,d}_metrics.json` separates pre-encoding IoU/edge scores from decoded error statistics with seams removed. D uses light rather than dark IoU for the figure. Decoded region classes always refer to the **original** target before inversion. Component sizes are 4-connected errors in pixels; mean gradient is a texture-sensitive sharpness proxy. Spatial overlap counts destination area with any native crop IoU above 0.5. Temporal overlap compares co-visible runs' actual observation-index intervals. Joint area requires both IoUs above 0.5 for the same pair. `{mode}_heatmap.png` accumulates source-pixel visits and marks the top ten exact rectangles. See each report's `definitions` for denominators.
+
+## Sun V3 — video wall experiments (frames 900–1049 only)
+
+Use the existing Python environment, `curl`, `ffmpeg` and `ffprobe`. Keep the V2 output for the last command. Each stage runs in its own process:
+
+```bash
+python -m badapple_china.cli sun-v3 motion
+python -m badapple_china.cli sun-v3 fixed_grid --source-video "/path/to/original.mp4"
+python -m badapple_china.cli sun-v3 stable_adaptive --source-video "/path/to/original.mp4"
+python -m badapple_china.cli sun-v3 compare --baseline output/sun_v2
+```
+
+The default directory is `output/sun_v3/`. Use a fresh `--output-dir` across stages for another experiment. `motion` writes a silent 3×3 fixed-region video (`solar_motion_preview.mp4`) and four simultaneous views of [AR 13664](https://svs.gsfc.nasa.gov/5286/) (`speed_comparison.mp4`). These are NASA/SDO AIA 171 Å **false-colour** images via Helioviewer. All four tests start at the same time; their **end** times differ. Clock steps are 36, 72, 144 and 288 seconds, selecting the nearest available observation within 18 seconds without repeats. Nominal speed is step × 30; the display uses actual timestamps. The selected 288-second series has 200 observations over nearly 16 hours. The separate tests and main sequence together require 335 JPEGs, not the entire archive. No looping, interpolation or grading. Downloads resume at completed images in `data/sun/aia171_20240510_v3/`.
+
+`motion.json` records the clocks, image IDs, SHA-256, URLs, detector windows and structural-change measurements. These measure changes to spatial patterns and gradients after discounting local gain/offset on reduced luma, **not** physical velocities. The track ranker favours change sustained over both one and four steps. Spatial reduction and temporal medians reduce sensitivity to compression noise and single-frame spikes; not every change is solar motion.
+
+V3-A fixes all 256 boxes at 80×60. V3-B starts with 160×120 boxes, subdivides to 80×60 and 40×30 only near sustained contours, and delays merging after the outline leaves. Children first try the exact reflected/rotated subrectangle of their parent's running clock. Parked parent clocks keep advancing. Both modes decide independently every frame using local polarity, age and solar drift. Candidate ranking considers offsets 0/2/4/8/12/16/24, with less weight after a predicted polarity reversal. Candidate clocks reserve enough real observations for the whole interval. A crop can stay for all 150 frames. No trajectory synthesis or direction matching.
+
+The two named MP4s have the V2 HUD and synchronized audio. `fixed_grid/` and `stable_adaptive/` contain PNGs, `summary.json` and the V2-format `frames.jsonl` described below. For V3, use the **`observations` array in `motion.json`**, not the larger download cache, to resolve the zero-based index. `comparison.mp4` lines up V2, A and B with the source inset. `motion_sources.mp4` shows the same panels with green continuations, red replacements, and blue splits/merges. No diagnostic overlays are used on the main mosaics.
+
+`metrics.json` and `metrics_frames.jsonl` classify all 149 transitions using decoded H.264 Y over the full 1280×960 mosaic including seams. A continuation requires an identical display box, crop and transform, with observation index +1. A split/merge is blue even when it inherits perfectly. Luma shares sum absolute differences by region; they are **not** a causal separation. Switch rate is by count among common boxes; grid change is by area. Shape metrics use the same pre-gutter thresholds as V2. Peak RSS measures Python (including mapped pages), excluding separate FFmpeg processes. The two V3 modes share a source clock; V2 differs in both imagery and cadence, so comparing it with V3 does not isolate algorithm effects.
+
+## Sun V2 — continuous video tiles (preview only)
+
+Use the existing environment, `curl`, `ffmpeg` and `ffprobe`. This mode requires the local original, not a downloaded copy or a previous render:
+
+```bash
+python -m badapple_china.cli sun-video --source-video "/path/to/original.mp4"
+```
+
+The default is decoded frames `[900,1050)` at 30 fps, with audio cut at the actual first frame PTS and re-encoded as AAC. Choose an empty `--output-dir` for another run. `--start-frame` and `--end-frame` accept an even interval of 2–150 frames. No full render is enabled.
+
+**Observations.** Data courtesy of NASA/SDO and the AIA science team, via [Helioviewer](https://api.helioviewer.org/docs/v2/api/index.html). See [SDO usage and attribution](https://sdo.gsfc.nasa.gov/gallery/copyright). These are **false-colour** extreme-ultraviolet observations, not visible-light colours. The two-hour sample starts at noon UTC on 2024-05-10. `getJPX` supplies the observation timeline; `getClosestImage` must match each timestamp and band exactly. `downloadImage` supplies a 1024×1024 colour JPEG by ID (4096×4096 native observation). No screenshot labels or client colour mapping. The catalogue rejects gaps over 36 s, repeated IDs and duplicate decoded frames. Each completed file is a resume point in `data/sun/` (about 22 MB of JPEGs plus a 609 MiB RGB memory map). Requests are spaced by at least 400 ms with four workers and bounded retries.
+
+**Playback.** One output frame per successive catalogue observation, not a uniform 12 s assumption. The typical 36 s step gives 1,080×; shorter steps give 360× or 720×. The disk, rectangle, UTC and speed refer **only to the sidebar crop**. Other cells can have different clocks. Playback never wraps. The 100,000 candidate 24-frame windows reserve enough observations to continue past their scoring window for the rest of the preview. This is a small sample, not 100,000 independent observing runs.
+
+The Mars quadtree uses both frames of a pair to decide whether to split (default maximum 32×32, optional `--max-grid 64`). A selection plays for both frames, then continues unless the loss improves enough to justify a cut. This avoids one-frame stills at the cost of occasional softness in fast contours. Children can inherit a geometrically exact subrectangle; a returning parent can resume its advancing clock. Uniform regions use multiframe brightness, texture and motion pools. Edge search uses FAISS on 8×6 luma plus mean, then 16×12 luma and silhouette error at offsets 0, 1 and 4, with stability and reuse penalties. These are scoring operations only. RGB is cropped, reflected/rotated and resized once per leaf; one pixel is trimmed per side for black seams.
+
+`output/sun_v2/` contains:
+
+- `sun_video_900_1050.mp4`, five PNGs including `frame_00944.png`, and `observations.mp4` (all observations, silent).
+- `comparison.mp4`: the selected source crop next to its position on the mosaic. Only this audit copy marks the mosaic.
+- `catalog.json`: ordered observations, URLs, timestamps and SHA-256. Each `frames.jsonl` record includes `focus` and `crops` (`[left,top,right,bottom,x,y,width,index,t]`). Boxes are exclusive-end, relative to `(34,60)`. Crop `width × (3*width/4)` at `(x,y)` in observation `index` (zero-based); mirror horizontally for `t >= 4`, rotate `(t % 4)*90°` counterclockwise, resize with Pillow Lanczos, then inset each edge by 1 px. Compare against PNG, not lossy H.264.
+- `summary.json`: pre-gutter full-resolution dark/light IoU and binary agreement (source 128, solar 63), mismatch within a 7×7 neighbourhood of a source transition, and timings. Mean run length counts uninterrupted appearances of the exact same box, crop, transform and next observation. Replacement rate excludes splits and merges. Static-region luma MAD compares only unchanged target masks in continuing boxes, excluding gutters; this includes sensor and JPEG noise and is not a physical velocity.
+
 ## Mars colour previews
 
 After installing the dependencies below, run `python -m badapple_china.cli mars-color --quadtree-static` from the repository root with `curl` and FFmpeg on PATH. This generates a five-second preview from the bundled China clip. Generated Mars videos, samples and summaries stay local under `output/`.

@@ -63,9 +63,53 @@ def add_common_paths(parser: argparse.ArgumentParser) -> None:
 def make_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="badapple-china",
-        description="Render Bad Apple!! with satellite imagery of China or Mars.",
+        description="Render Bad Apple!! with satellite imagery of China, Mars or the Sun.",
     )
     sub = parser.add_subparsers(dest="command", required=True)
+
+    sun = sub.add_parser("sun-video", help="preview continuous SDO/AIA 171 Å video tiles")
+    sun.add_argument("--source-video", required=True, type=Path, help="local 30 fps source with audio")
+    sun.add_argument("--data-dir", type=Path, default=Path("data/sun"))
+    sun.add_argument("--output-dir", type=Path, default=Path("output/sun_v2"))
+    sun.add_argument("--max-grid", choices=(32, 64), type=int, default=32)
+    sun.add_argument("--start-frame", type=int, default=900)
+    sun.add_argument("--end-frame", type=int, default=1050, help="exclusive; even length, 2–150 frames")
+
+    wall = sub.add_parser("sun-v3", help="solar motion tests and 5 s continuous video walls")
+    wall.add_argument("stage", choices=("motion", "fixed_grid", "stable_adaptive", "compare"))
+    wall.add_argument("--source-video", type=Path, help="local original, required for both mosaic stages")
+    wall.add_argument("--data-dir", type=Path, default=Path("data/sun"))
+    wall.add_argument("--output-dir", type=Path, default=Path("output/sun_v3"))
+    wall.add_argument("--baseline", type=Path, default=Path("output/sun_v2"))
+
+    cd = sub.add_parser("sun-cd", help="V3-C quiet background / V3-D golden silhouette previews")
+    cd.add_argument("stage", choices=("c", "d", "compare", "metrics"))
+    cd.add_argument("--source-video", type=Path, required=True)
+    cd.add_argument("--data-dir", type=Path, default=Path("data/sun"))
+    cd.add_argument("--output-dir", type=Path, default=Path("output/sun_v3_cd"))
+
+    experiments = sub.add_parser("sun-events", help="HD event library and V4 motion experiments")
+    experiments.add_argument("stage", choices=("collect", "survey", "e1", "e2", "e3", "e4", "e4_short",
+                                               "a", "b", "c", "fronts", "front-review", "compare", "report"))
+    experiments.add_argument("--source-video", type=Path)
+
+    camera = sub.add_parser("sun-camera", help="V5 continuous camera experiments, frames 900–1049")
+    camera.add_argument("stage", choices=("plan", "render", "review", "all"))
+    version = camera.add_mutually_exclusive_group()
+    version.add_argument("--ensemble", action="store_true", help="V5-C coordinated tracks from V5-B3")
+    version.add_argument("--detail", action="store_true", help="V5-D high-resolution contour fitting from V5-C")
+    version.add_argument("--ridges", action="store_true", help="V5-D2 thin-structure search from V5-D")
+    version.add_argument("--layout", action="store_true", help="V5-E fixed nonuniform layout from V5-D2")
+    camera.add_argument("--source-video", type=Path, required=True)
+
+    motion = sub.add_parser("sun-library", help="seven motion pools from 171 Å observations")
+    motion.add_argument("stage", choices=("collect", "index", "list", "export", "preview", "render", "review",
+                                         "eight", "eight-review"))
+    motion.add_argument("--source-video", type=Path)
+    motion.add_argument("--tag", choices=("filament", "outflow", "return", "dimming", "expansion", "loops", "corona"))
+    motion.add_argument("--event")
+    motion.add_argument("--frames", type=int)
+    motion.add_argument("--limit", type=int, default=5)
 
     mars = sub.add_parser("mars-color", help="render using the USGS Viking colour mosaic")
     mars.add_argument("--data-dir", type=Path, default=Path("data/mars"))
@@ -228,7 +272,99 @@ def make_parser() -> argparse.ArgumentParser:
 def main() -> None:
     parser = make_parser()
     args = parser.parse_args()
-    if args.command == "mars-color":
+    if args.command == "sun-camera":
+        from .sun_camera import MODES as variants, ROOT as root, plan
+        from .sun_camera_render import render
+        from .sun_camera_review import review
+        if args.layout:
+            from .sun_layout import ROOT as root, plan
+            variants = ("e",)
+        elif args.ridges:
+            from .sun_ridges import ROOT as root, plan
+            variants = ("d2",)
+        elif args.detail:
+            from .sun_detail import ROOT as root, plan
+            variants = ("d",)
+        elif args.ensemble:
+            from .sun_ensemble import ROOT as root, plan
+            variants = ("c",)
+        if args.stage in ("plan", "all"):
+            plan(args.source_video)
+        if args.stage in ("render", "all"):
+            render(args.source_video,root,variants)
+        if args.stage in ("review", "all"):
+            review(args.source_video,root,mode=variants[0] if len(variants)==1 else None)
+        return
+    if args.command == "sun-library":
+        from . import sun_library
+
+        if args.stage in ("render", "eight"):
+            if not args.source_video or not args.source_video.is_file():
+                parser.error("Provide --source-video with the original local file")
+            from .sun_event_render import render
+            render(args.source_video, "eight" if args.stage == "eight" else "specialists")
+        elif args.stage == "eight-review":
+            from .sun_eight import review
+            review()
+        elif args.stage == "list":
+            if args.limit <= 0:
+                parser.error("--limit must be positive")
+            for row in sun_library.clips(args.tag, length=args.frames, event=args.event, limit=args.limit):
+                print(row)
+        elif args.stage == "collect":
+            sun_library.collect()
+        elif args.stage == "index":
+            sun_library.index()
+        else:
+            from . import sun_library_review
+            if args.stage == "export":
+                if not args.tag:
+                    parser.error("export requires --tag")
+                sun_library_review.export(args.tag,args.event,args.frames)
+            elif args.stage == "preview":
+                sun_library_review.preview()
+            else:
+                sun_library_review.review()
+    elif args.command == "sun-events":
+        from .sun_events import Archive, E, V
+
+        if args.stage == "collect":
+            Archive().collect()
+        elif args.stage == "survey":
+            from .sun_survey import survey
+            survey()
+        elif args.stage == "report":
+            from .sun_event_report import report
+            report()
+        elif args.stage == "front-review":
+            from .sun_fronts import review
+            review()
+        elif not args.source_video or not args.source_video.is_file():
+            parser.error("Provide --source-video with the original local file")
+        elif args.stage == "compare":
+            from .sun_flow_compare import compare
+            from .sun_event_metrics import evaluate
+            from .sun_events import D
+
+            evaluate(args.source_video, D.parent / "v3_d_golden_silhouette_900_1050.mp4", D,
+                     report_dir=E / "baseline")
+            compare(args.source_video, E, V)
+        else:
+            from .sun_event_render import render
+            render(args.source_video, args.stage)
+    elif args.command == "sun-cd":
+        from .sun_cd import run
+
+        run(args)
+    elif args.command == "sun-v3":
+        from .sun_v3 import run
+
+        run(args)
+    elif args.command == "sun-video":
+        from .sun import render_sun
+
+        render_sun(args.source_video, args.output_dir, args.data_dir, args.max_grid, args.start_frame, args.end_frame)
+    elif args.command == "mars-color":
         from .mars import render_mars
 
         version = next((name for name in ("quadtree_static", "quadtree", "adaptive", "terrain", "detail") if getattr(args, name)),
