@@ -63,7 +63,7 @@ def add_common_paths(parser: argparse.ArgumentParser) -> None:
 def make_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="badapple-china",
-        description="Render Bad Apple!! with satellite imagery of China, Mars, the Sun or Earth's weather.",
+        description="Render Bad Apple!! with imagery of China, Mars, the Sun, Earth's weather or ocean waves.",
     )
     sub = parser.add_subparsers(dest="command", required=True)
 
@@ -124,6 +124,32 @@ def make_parser() -> argparse.ArgumentParser:
     experiments.add_argument("--full", action="store_true", help="render the entire local video with V5")
     weather.add_argument("--source-video", type=Path, default=Path("data/bad_apple_source.mp4"))
     weather.add_argument("--wall-only", action="store_true", help="render only the weather wall(s)")
+
+    ocean = sub.add_parser("ocean-video", help="V6-B: strict 8x8 real surf, preview or resumable B1 render")
+    ocean.add_argument("--data-dir", type=Path, default=Path("data/ocean"))
+    ocean.add_argument("--output-dir", type=Path, help="override the per-mode output directory")
+    ocean.add_argument("--source-video", type=Path, default=Path("data/bad_apple_source.mp4"))
+    ocean_mode = ocean.add_mutually_exclusive_group()
+    ocean_mode.add_argument("--wall-only", action="store_true", help="audit footage and preview it without matching")
+    ocean_mode.add_argument("--detail", action="store_true", help="refine thin features in the V2 white surf preview")
+    ocean_mode.add_argument("--shapes", action="store_true", help="match V3 shots against the foam shape catalogue")
+    ocean_mode.add_argument("--motion", action="store_true", help="compare moving foam trajectories with V4 shots")
+    ocean_mode.add_argument("--adaptive-time", action="store_true", help="allow short V6 takes around fast details")
+    ocean_mode.add_argument("--continuity", action="store_true", help="V7: match ocean colour and cross-cell contours")
+    ocean_mode.add_argument("--full", action="store_true", help="render the complete 30 fps original in resumable parts")
+    ocean_mode.add_argument("--benchmark", action="store_true", help="time the production pipeline on the first 15 seconds")
+    ocean.add_argument("--resume", action="store_true", help="reuse verified production checkpoints")
+    ocean.add_argument("--backend", choices=("auto", "cpu", "metal"), default="auto", help="production descriptor search")
+    ocean.add_argument("--encoder", choices=("auto", "x264", "videotoolbox"), default="auto", help="production H.264 encoder")
+    ocean.add_argument("--baseline-dir", type=Path, help="override previous version's input directory")
+
+    shapes = sub.add_parser("ocean-shapes", help="mine real surf geometry and export a contact sheet")
+    shapes.add_argument("--data-dir", type=Path, default=Path("data/ocean"))
+    shapes.add_argument("--output-dir", type=Path, default=Path("output/ocean_v4"))
+    selection = shapes.add_mutually_exclusive_group()
+    selection.add_argument("--kind", choices=("ribbon", "fork", "tip", "isolated", "arc", "filament"))
+    selection.add_argument("--row", type=int, help="inspect one catalogue row and the surrounding 17 native frames")
+    shapes.add_argument("--rebuild", action="store_true", help="rescan video even if a catalogue exists")
 
     mars = sub.add_parser("mars-color", help="render using the USGS Viking colour mosaic")
     mars.add_argument("--data-dir", type=Path, default=Path("data/mars"))
@@ -414,6 +440,47 @@ def main() -> None:
             out = Path(f"output/weather_v{version}")
         weather_video(args.data_dir, args.source_video, out, wall_only=args.wall_only,
                       pacific=args.pacific, flow=args.flow, joint=args.joint)
+    elif args.command == "ocean-shapes":
+        from .ocean_shapes import catalogue
+
+        catalogue(args.data_dir, args.output_dir, args.kind, args.rebuild, args.row)
+    elif args.command == "ocean-video":
+        if args.full or args.benchmark:
+            if args.baseline_dir:
+                parser.error("production mode uses the catalogues, not --baseline-dir")
+            from .ocean_full import render_full
+
+            folder = "ocean_benchmark" if args.benchmark else "ocean_full"
+            render_full(args.data_dir, args.output_dir or Path("output") / folder, args.source_video,
+                        benchmark=args.benchmark, resume=args.resume, backend=args.backend, encoder=args.encoder)
+            return
+        if args.resume or args.backend != "auto" or args.encoder != "auto":
+            parser.error("--resume, --backend and --encoder require --benchmark or --full")
+        from .ocean import render_ocean
+
+        if args.continuity:
+            from .ocean_continuity import render_continuity
+
+            render_continuity(args.data_dir, args.output_dir or Path("output/ocean_v7"), args.source_video,
+                              args.baseline_dir or Path("output/ocean_v6"))
+        elif args.adaptive_time:
+            from .ocean_time import render_adaptive
+
+            render_adaptive(args.data_dir, args.output_dir or Path("output/ocean_v6"), args.source_video,
+                            args.baseline_dir or Path("output/ocean_v5"))
+        elif args.shapes or args.motion:
+            from .ocean_shapes import render_shapes
+
+            version = 5 if args.motion else 4
+            render_shapes(args.data_dir, args.output_dir or Path(f"output/ocean_v{version}"), args.source_video,
+                          args.baseline_dir or Path(f"output/ocean_v{version-1}"), motion=args.motion)
+        elif args.detail:
+            from .ocean_detail import render_detail
+
+            render_detail(args.data_dir, args.output_dir or Path("output/ocean_v3"), args.source_video,
+                          args.baseline_dir or Path("output/ocean_v2"))
+        else:
+            render_ocean(args.data_dir, args.output_dir or Path("output/ocean_v2"), args.source_video, args.wall_only)
     elif args.command == "mars-color":
         from .mars import render_mars
 

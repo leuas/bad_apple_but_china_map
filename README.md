@@ -233,6 +233,104 @@ This writes `output/weather_full/joint.mp4` (1080p HUD), `joint_clean.mp4` (1280
 and a lower-bitrate `preview.mp4`. Rerun the same command to resume a stopped render.
 See [WEATHER.md](WEATHER.md) for the source survey, display rule, outputs, trajectory format and metrics.
 
+## V6-B Ocean — production and previews
+
+[Chinese covers](output/ocean_covers/) are available in 16:9 and 4:3. A compares the original with the rendered mosaic; B and C are artwork, not video frames.
+
+### Production B1 and a 15-second speed test
+
+These modes use the same integrated planner. They need the reviewed clips, the full 4:3 30 fps original, FFmpeg with `ffprobe`, and the two local catalogues `data/ocean/library_v2.npz` and `data/ocean/foam_shapes.npz`. For a fresh checkout, follow the footage instructions below and run `ocean-video --wall-only` and `ocean-shapes` once. No V2–V7 intermediate video is required.
+
+```bash
+pip install -e '.[ocean,ocean-metal]'   # on Apple Silicon; .[ocean] alone for CPU
+python -m badapple_china.cli ocean-video --benchmark
+python -m badapple_china.cli ocean-video --full
+python -m badapple_china.cli ocean-video --full --resume
+```
+
+`--benchmark` takes the first 450 decoded frames (or the whole input if shorter) into `output/ocean_benchmark/`. `--full` uses all frames in `output/ocean_full/`. Override `--source-video`, `--data-dir` or `--output-dir` as needed. Keep different runs in separate directories. Each produces `b1.mp4` (1080p HUD), `b1_main.mp4` (1280×960), `b1_tracks.json`, `sources.json` and `report.json`. The per-part breakdown records actual search backends, H.264 encoder, match, native replay and encode timings. `projected_full_parts_s` scales only those per-part costs, excluding one-time preparation and final assembly. Results depend on scene complexity, storage and thermal throttling.
+
+The integrated planner reuses the contour and shape indexes and the decoded proxies in memory. It selects the time intervals first, then compares moving crops, applies detail and seam priorities, and optimizes adjacent colours once. This is a faster search with different candidate budgets, **not** a pixel-identical rerun of every experimental stage. The grid and native crop rules are unchanged. Adaptive cut times are not subject to V6's five-cut cap, notably at full-screen inversions. The renderer uses five-second planning windows and commits four seconds per part, except at EOF, carrying active shots into the next window for staggered handoffs. The 6,573-frame original has 55 parts. Only verified parts with a matching input configuration, catalogue hashes, encoder and checkpoint chain are reused. Restart with the same flags and `--resume`; an invalid part and its suffix are recomputed. Keep `parts/` for recovery. The two silent H.264 streams are joined without video re-encoding and the original audio is trimmed once per output using the first video PTS.
+
+**Acceleration:** `--backend auto` tries MLX/Metal for tiled float32 nearest-neighbour searches on Apple Silicon, falling back to FAISS CPU. `--backend metal` requires GPU access and fails rather than silently using CPU. `--encoder auto` separately probes two simultaneous hardware H.264 sessions via VideoToolbox, falling back to x264 if the probe fails. `--encoder videotoolbox` requires the hardware encoder. Neither option moves native video decoding or the entire trajectory solver to the GPU. To compare on the same machine, run in a terminal with GPU access:
+
+```bash
+python -m badapple_china.cli ocean-video --benchmark --backend cpu --encoder x264 --output-dir output/ocean_cpu
+python -m badapple_china.cli ocean-video --benchmark --backend metal --encoder x264 --output-dir output/ocean_metal
+python -m badapple_china.cli ocean-video --benchmark --backend metal --encoder videotoolbox --output-dir output/ocean_hw
+```
+
+### Preview inputs and V2
+
+Install FFmpeg (including `ffprobe`) and `pip install -e '.[ocean]'`. From the repository root:
+
+```bash
+python -m badapple_china.cli ocean-video --wall-only
+python -m badapple_china.cli ocean-video
+```
+
+The first command needs **only** the surf clips. On an empty checkout it writes the list `output/ocean_v2/sources.json` and stops. Open the listed Mixkit pages, check the [Free License](https://mixkit.co/license/modal/videoFree/) and [terms](https://mixkit.co/terms/), then save the Full HD versions in `data/ocean/<id>.mp4` and rerun. The 30 reviewed files total 2.58 GB; the renderer checks their SHA-256 hashes. No stock footage is bundled or automatically downloaded. Attribution is optional; the manifest records each contributor. These permissions do not cover Bad Apple!! or its music.
+
+Use the supplied full 4:3 original at `data/bad_apple_source.mp4` or pass `--source-video PATH`. Only decoded frames **900–1049** are rendered. The opening timestamp is taken from frame 900, including any offset from the audio. Outputs are local and ignored by Git. New previews go to `output/ocean_v2/`, leaving the 11-clip `output/ocean_v1/` baseline untouched:
+
+- `wall.mp4`: silent, unmatched 4×4 wall (in `wall_ids` order, starting at 3 s). `footage.json` measures luma, Laplacian variance and mean absolute change over three native frames at quarter resolution. `dark`/`bright` count five-second 256×192 windows passing sampled tone limits; `contours` counts high-contrast position/time/scale anchors, not independent films. `top` in the manifest excludes the upper part of selected oblique shots from matching.
+- `b1.mp4` (inverted **target**, white surf figure), `b2.mp4` (original polarity), `*_main.mp4` (1280×960 without HUD), `camera.mp4` (B1 fixed vs moving), `sync.mp4` (original and both versions). The 1080p HUD uses a separate cell locator; no labels or outlines are drawn on the mosaic. All matched renders include the original interval re-encoded to AAC.
+- `*_tracks.json`: row-major cells, zero-based `focus`, original frame index and PTS. Decode the indicated native `frame` of `<id>.mp4` at 24000/1001 fps. Crop `rect=[x,y,width,height]`, resize with OpenCV `INTER_AREA` to 160×120 (120×160 for odd quarter turns), rotate `ccw` degrees, then optionally mirror horizontally. Overwrite one pixel on each side of each internal seam with black. Compare to the lossless `*_main_944.png`, not H.264. Each cell has a distinct space-time crop; multiple cells may use the same film. `age=0` starts a shot; `velocity` is in native pixels per output frame.
+- `report.json`: binary agreement before gutters/encoding (native 160×120 tiles at luma ≥126 vs 32×24 target cells at ≥128 repeated 5×), agreement on contour cells (target SD >20), bright IoU, cuts, hold times, camera speed, within-shot luma changes and actual source usage.
+
+`data/ocean/library_v2.npz` stores 16×12 contour previews and metadata, not encoded subclips. Anchor columns are source index into `source_ids`, native frame, x, y, width, height, quarter turns. FAISS searches gray and binary descriptors. The second pass tests fixed and constant-velocity tracks at offsets 0/1/3/6/12/18/24/30/36/42/44 where available. The 32×24 pass measures each frame, including normal flow, edge orientation, tone change and neighbour consistency. Dynamic programming chooses whole shots, charging for cuts and forbidding direct jumps within the same source. Cuts are staggered across cells. The minimum hold is ten frames, with a penalty for holds under 15 frames. Contour shots can last 45 frames; interiors may hold all 150. Comparable interior takes from less-used sources are preferred. Translation is bounded to 6.4% of the crop per axis per frame; scale and orientation stay fixed within each shot. Native frames are repeated as needed for 30 fps, never blended or reversed.
+
+### V3 — thin features and moving fingers
+
+After the V2 render, run `python -m badapple_china.cli ocean-video --detail`. This refines **B1 only**, reading `data/ocean/library_v2.npz` and the B1 tracks and main video from `output/ocean_v2/` (`--baseline-dir`). It writes a new five-second `b1.mp4`, `b1_main.mp4`, lossless samples, tracks, attribution and metrics to `output/ocean_v3/` (`--output-dir`). It does not download more footage or change V2.
+
+`detail.mp4` compares the original, V2 and V3 at normal speed with the same enlarged region underneath each. The last second shows the hand. `finger.json` measures foreground overlap in the two cells above the knuckles (zero-based 26 and 27, frames 1026–1049, excluding seams). It compares dark original pixels against bright surf in the decoded main videos, not an anatomical finger segmentation. Recall measures how much of the target was covered, precision penalizes stray foam, and IoU measures both. These review coordinates do not influence selection.
+
+The matcher looks for narrow protrusions and gaps on the whole source silhouette **before** dividing it into cells. It gives these features extra weight during retrieval and path scoring, not during rendering. V2 takes remain candidates, with extra cut points around persistent details and a ten-frame minimum. For each new candidate, dynamic programming finds a single path of rigid translations through a lattice of source crops. Only the camera path is smoothed. Each lattice step is the crop's longer side divided by 24. Speed is limited to 2, 3 or 5 steps per axis per frame depending on detail and motion, acceleration to one third of that per frame, before pixel rounding. In V3 `velocity` is the actual displacement from the previous crop, zero at a cut. The native frame and `rect` remain authoritative for replay.
+
+### V4 — searchable natural foam shapes
+
+```bash
+python -m badapple_china.cli ocean-shapes                 # build or reuse the local catalogue
+python -m badapple_china.cli ocean-shapes --kind fork     # inspect balanced Y candidates only
+python -m badapple_china.cli ocean-shapes --row 34379     # inspect a row number from the sheet
+python -m badapple_china.cli ocean-video --shapes         # compare against the existing V3 B1 preview
+```
+
+`ocean-shapes` needs the reviewed clips but no Bad Apple input or previous index. It scans every eighth native frame at four scales in two orientations. `--rebuild` forces a new scan. `output/ocean_v4/shapes.png` pairs actual crops with their analysis diagrams (teal skeleton, white endpoints, orange junctions); `shapes.json` identifies the frames and rectangles. Single-category sheets use the category as filename. These are geometric candidates, not verified semantic labels: surf, reflections and light rock can all cross the brightness threshold.
+
+`data/ocean/foam_shapes.npz` is a local NumPy archive. `anchor` uses the V2 column order, with time in native frames. `source_ids` and `hashes` link to `sources.json`. `gray` is a 32×24 preview; `mask`, `spine`, `endpoints` and `junctions` use `np.unpackbits(..., axis=2)`. `shape` stores principal-axis extent, area/extent width, angle in radians modulo π, relative bend, taper, junction and endpoint counts and support on both flanks. Bits of `shape["tags"]` follow `kinds`: `ribbon`, `fork`, `tip`, `isolated`, `arc`, `filament`. Tags overlap. `balanced_forks(bank)` narrows the broad fork class to three well-separated arms around one junction. `motion` is mean absolute luma change at +8 frames. `persistence` is the mean overlap of the anchor component with bright pixels in the same box at +4 and +8; it is not a guaranteed lifetime.
+
+`usable(bank)` filters on motion, persistence and the component's approximate RGB (`foam_rgb`) to reduce static rocks and golden reflections. `shape_counts.json` reports raw counts by source and eligible counts by shape. `--row N` writes `shape_N.json` with the measurements and a lossless animated `shape_N.png` for visual inspection. It shows the same source rectangle from eight frames before the anchor to eight frames after it. Only requested examples are exported, not hundreds of thousands of encoded subclips.
+
+V4 searches oriented masks, skeletons, endpoints, junctions and dimensions with FAISS. It uses V3's shot boundaries unchanged. A candidate must fit the whole take, stay near the hit at the query pose and improve the weighted path score. `shape_matches.json` records each winning seed and the affected cell and half-open original-frame interval. `b1_tracks.json` gives the **actual** camera positions. Only one original RGB rectangle is rendered per cell; the analysis diagrams never enter the mosaic. `detail.mp4` and `finger.json` now compare V3 with V4 using the same hand region. Pass `--baseline-dir` to select an alternative V3 directory.
+
+### V5 — match crest motion
+
+Run `python -m badapple_china.cli ocean-video --motion` after V4. It reads the same `foam_shapes.npz` and V4's B1 tracks and main video. `--baseline-dir` overrides the V4 input. Results go to `output/ocean_v5/` by default, without overwriting V4. The shot boundaries, 64-cell layout, source cadence and single-rectangle rendering are unchanged.
+
+V5 first ranks shape hits by **native motion with the crop held still** over up to nine output ticks around the query pose. It measures changes of the dominant bright component's two principal-axis tips, orientation modulo 180°, length, effective width, presence and skeleton junctions. These are geometric proxies, not tracking of individual water particles. A beam search then optimizes position and velocity jointly, with a backward estimate of remaining error. New crest tracks move at most three lattice steps per axis per tick (five for fast poses), and velocity changes by at most one step per tick before integer rounding. One step equals the longer crop dimension divided by 24.
+
+For fast reversals, a second search can keep the V4 source, timestamps and orientation and adjust only the pan at half-step precision. It scores motion on each transition and retains the V4 bounds of five steps of speed and 5/3 steps of acceleration per axis. `motion_matches.json` distinguishes `crest` (new catalogue hit) and `retrack` (reframed V4 take), recording half-open frame ranges and proxy scores. Motion and combined errors must fall and foreground IoU must not fall on the complete shot at 32×24.
+
+The proxy scores are not a guarantee of higher decoded-video quality. Check `detail.mp4`, `hand_motion.png` and `finger.json` for the separate V4/V5 hand comparison on encoded frames 1026–1049. `hand_motion.json` measures the horizontal centre of **all** foreground pixels in the two-cell region, excluding seams. Its error is the mean absolute difference from the original's frame-to-frame displacement over consecutive pairs visible in all three videos. Missing observations are counted, not interpolated. The review coordinates are never used by the search.
+
+### V6 — adaptive shot timing, fixed 8×8 grid
+
+After V5, run `python -m badapple_china.cli ocean-video --adaptive-time`. This uses the same local clips and `foam_shapes.npz`, reads `output/ocean_v5/` (or `--baseline-dir`) and writes the five-second B1 experiment to `output/ocean_v6/`. No new downloads are needed.
+
+V6 keeps each V5 take as a fallback. It detects short crossings from thin-feature weights, local foreground area and frame-to-frame change, without hand-specific coordinates. Fast crossings can use 3–9 frame takes, slower detail 6–12. A candidate must also have motion on a majority of visible poses with the sensor rectangle held still. Long nearly uniform runs (at least 60 frames of dark water or 30 frames of foam) can extend a fixed V5 crop across a cut when source time permits. These are eligibility thresholds, not hard minimums for every background fragment. In particular, an existing take may fill a shorter gap between crossings.
+
+The edit minimizes total weighted frame error plus a cut cost, forbids back-to-back jumps within one film, and reserves at most five simultaneous cell cuts per frame. `timing.json` gives the half-open intervals for each zero-based cell: `baseline` (unchanged), `hold` (part of a previous shot), `stable` (extended), `fast` or `fine` (new catalogue takes). The V5/V6 comparisons use the same review regions and metrics as V5. Neither the number of cells nor the rendering rules change.
+
+### V7 — natural colour and contour continuity across the grid
+
+Run `python -m badapple_china.cli ocean-video --continuity` with the V6 B1 render and `data/ocean/library_v2.npz` available. It writes the same 150-frame interval to `output/ocean_v7/`. Use `--baseline-dir` and `--output-dir` to override the V6 input and V7 destination, respectively. No more footage is downloaded.
+
+The V6 cut times stay fixed. Each take competes with fresh cool-water matches, alternative fixed interiors, whole-window shifts and continuous pans. The matcher gives extra weight to the positions where the reference crosses a shared edge. Alternating passes compare a take to its current neighbours over every overlapping frame. The cost rewards paired foam at intended crossings and similar natural colours where the reference has the same tone on both sides. It does not try to close real gaps. Bounds on shot error, foreground overlap and fast-detail movement protect the V6 solution. The renderer still uses single ungraded source rectangles and black 2 px seams.
+
+`continuity_edits.json` lists changed shots; `b1_tracks.json` gives every native crop. `seams.json` independently compares the decoded main videos at all 112 internal boundaries. Each test point averages three visible pixels on either side, skipping gutters. A crossing requires both sides to be bright (dark in the original). `crossing_iou` measures overlap of observed and expected crossing positions, **not** connected-component identity. `chroma_mae` is the mean absolute difference of G−R and B−R across same-tone boundaries. `warm_fraction` counts samples on a five-pixel stride with R > 50 and R−B > 15, not classified objects. `upper` covers the first two rows of seams in frames 900–989; `hand` covers the seam below cells 26/27 in frames 1026–1049. Both are review regions only.
+
 ## Mars colour previews
 
 After installing the dependencies below, run `python -m badapple_china.cli mars-color --quadtree-static` from the repository root with `curl` and FFmpeg on PATH. This generates a five-second preview from the bundled China clip. Generated Mars videos, samples and summaries stay local under `output/`.
